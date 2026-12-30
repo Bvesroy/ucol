@@ -14,6 +14,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.models.task import Task
 from app.models.workspace import (
     PublishApprovalModel,
@@ -1293,6 +1294,24 @@ class WorkspaceService:
                 code="invalid_approver_metadata",
             )
 
+        settings = get_settings()
+        admin_ids = set(settings.approved_admin_ids)
+        operator_ids = set(settings.approved_operator_ids)
+        if admin_ids or operator_ids or settings.require_server_approver_registry:
+            if payload.approver_role == "admin":
+                authorized = approver_id in admin_ids
+            else:
+                authorized = approver_id in (operator_ids | admin_ids)
+            if not authorized:
+                raise RepositoryPolicyError(
+                    f"Approver '{approver_id}' is not authorized for role '{payload.approver_role}' in server approver registry",
+                    code="unverified_approver_identity",
+                    details={"approver_id": approver_id, "approver_role": payload.approver_role},
+                )
+            trust_mode = "server_approver_registry"
+        else:
+            trust_mode = "delegated_identity_boundary"
+
         now = utcnow()
         if _as_utc(approval.expires_at) <= now:
             if approval.status in {
@@ -1366,7 +1385,8 @@ class WorkspaceService:
             actor=approver_id,
             message=(
                 f"Publish approval {approval_id} {payload.decision} by "
-                f"{payload.approver_role}:{approver_id} via {approval_source}"
+                f"{payload.approver_role}:{approver_id} via {approval_source} "
+                f"(trust_mode={trust_mode})"
             ),
             approval_granted=(payload.decision == "approved"),
             commit_sha=approval.commit_sha,

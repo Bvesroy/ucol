@@ -1315,3 +1315,135 @@ def test_scenario_12_artifact_integrity_provenance_and_fail_closed(
         execution_service.get_artifact(db_session, session_id, art_id)
     with pytest.raises(ArtifactIntegrityError):
         execution_service.list_artifacts(db_session, session_id)
+
+
+def test_server_approver_registry_enforces_role_identity(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Server-side approver registry rejects spoofed roles and records trust_mode."""
+    from app.config import get_settings
+
+    monkeypatch.setenv("UCOL_ALLOW_LOCAL_GIT_REMOTES", "1")
+    bare, _ = _init_bare_remote(tmp_path)
+    adapter = _RealGitSandboxAdapter()
+    manager = SandboxManager(providers={"smolvm": adapter})
+    app.dependency_overrides[get_sandbox_manager] = lambda: manager
+
+    try:
+        task_id = _create_task(client, auth_headers)
+        reg = client.post(
+            "/api/v1/repositories",
+            headers=auth_headers,
+            json={
+                "repo_id": "repo-reg",
+                "name": "local/reg",
+                "remote_url": str(bare),
+                "default_branch": "main",
+                "allowed_branches": ["feat/*"],
+            },
+        )
+        assert reg.status_code == 201
+        ws = client.post(
+            "/api/v1/workspaces",
+            headers=auth_headers,
+            json={
+                "task_id": task_id,
+                "repo_id": "repo-reg",
+                "base_ref": "main",
+                "working_branch": "feat/reg-test",
+                "idempotency_key": "ws-reg-1",
+            },
+        )
+        assert ws.status_code == 201
+        ws_id = ws.json()["workspace_id"]
+        ws_path = Path(ws.json()["workspace_path"])
+        (ws_path / "reg.txt").write_text("reg\n", encoding="utf-8")
+        cm = client.post(
+            f"/api/v1/workspaces/{ws_id}/commit",
+            headers=auth_headers,
+            json={
+                "message": "feat: reg",
+                "files": ["reg.txt"],
+                "actor": "agent-2",
+                "idempotency_key": "cm-reg-1",
+            },
+        )
+        assert cm.status_code == 200
+        req_resp = client.post(
+            f"/api/v1/workspaces/{ws_id}/approvals",
+            headers=auth_headers,
+            json={"actor": "agent-2", "idempotency_key": "apr-reg-1"},
+        )
+        assert req_resp.status_code == 201
+        approval_id = req_resp.json()["approval_id"]
+
+        # 1. Configure server-side registry: only admin-1 is admin, op-1 is operator
+        monkeypatch.setenv("APPROVED_ADMIN_IDS", "admin-1")
+        monkeypatch.setenv("APPROVED_OPERATOR_IDS", "op-1")
+        get_settings.cache_clear()
+
+        spoof = client.post(
+            f"/api/v1/approvals/{approval_id}/confirm",
+            headers=auth_headers,
+            json={
+                "approver_id": "op-1",
+                "approver_role": "admin",
+                "approval_source": "telegram",
+                "decision": "approved",
+            },
+        )
+        assert spoof.status_code == 403
+        assert spoof.json()["error"]["code"] == "unverified_approver_identity"
+
+        # 2. Strict mode with empty registry rejects unverified approvers
+        monkeypatch.delenv("APPROVED_ADMIN_IDS", raising=False)
+        monkeypatch.delenv("APPROVED_OPERATOR_IDS", raising=False)
+        monkeypatch.setenv("REQUIRE_SERVER_APPROVER_REGISTRY", "true")
+        get_settings.cache_clear()
+
+        strict_reject = client.post(
+            f"/api/v1/approvals/{approval_id}/confirm",
+            headers=auth_headers,
+            json={
+                "approver_id": "admin-1",
+                "approver_role": "admin",
+                "approval_source": "telegram",
+                "decision": "approved",
+            },
+        )
+        assert strict_reject.status_code == 403
+        assert strict_reject.json()["error"]["code"] == "unverified_approver_identity"
+
+        # 3. Verified admin succeeds and records trust_mode=server_approver_registry
+        monkeypatch.setenv("APPROVED_ADMIN_IDS", "admin-1")
+        get_settings.cache_clear()
+
+        ok = client.post(
+            f"/api/v1/approvals/{approval_id}/confirm",
+            headers=auth_headers,
+            json={
+                "approver_id": "admin-1",
+                "approver_role": "admin",
+                "approval_source": "telegram",
+                "decision": "approved",
+            },
+        )
+        assert ok.status_code == 200
+        assert ok.json()["status"] == "approved"
+
+        events = client.get(
+            f"/api/v1/workspaces/{ws_id}/events", headers=auth_headers
+        ).json()
+        assert any("trust_mode=server_approver_registry" in e["message"] for e in events)
+
+        client.post(
+            f"/api/v1/workspaces/{ws_id}/cleanup",
+            headers=auth_headers,
+            json={"actor": "agent-2"},
+        )
+    finally:
+        get_settings.cache_clear()
+        app.dependency_overrides.pop(get_sandbox_manager, None)

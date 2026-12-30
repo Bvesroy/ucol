@@ -52,6 +52,9 @@ Response (`201 Created` or `200 OK` on idempotency replay): `PublishApprovalResp
 }
 ```
 - Validates `approver_role in {"admin", "operator"}` and non-empty `approver_id` + `approval_source`.
+- **Server-Side Approver Identity Verification**:
+  - When `APPROVED_ADMIN_IDS` / `APPROVED_OPERATOR_IDS` or `REQUIRE_SERVER_APPROVER_REGISTRY=true` is configured in `backend/app/config.py`, the backend independently verifies `approver_id` against the server-side role allowlist (`trust_mode: server_approver_registry`), rejecting spoofed roles or unlisted IDs with `403 Forbidden` (`unverified_approver_identity`).
+  - When those lists are unconfigured and `REQUIRE_SERVER_APPROVER_REGISTRY=false`, the backend operates in explicit `delegated_identity_boundary` mode (trusting Agent 2 as the authenticated internal identity boundary) and records that mode in the audit log.
 - Validates `commit_sha` matches the approval's bound `commit_sha` (if provided).
 - Rejects expired approvals (`403` / `409`).
 - Transitions `requested` → `approved` (or `rejected`).

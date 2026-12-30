@@ -15,6 +15,7 @@ from app.models.workspace import WorkspaceAuditEventModel, WorkspaceModel
 from app.providers.base import ExecutionOutput, SandboxProviderAdapter
 from app.schemas.execution import CapabilityStatus, SandboxProfile
 from app.schemas.workspace import (
+    PublishApprovalCreateRequest,
     RepositoryRegisterRequest,
     WorkspaceCommitRequest,
     WorkspaceCreateRequest,
@@ -233,19 +234,68 @@ def test_workspace_service_rejects_unapproved_publish(
     db_session.add(ws)
     db_session.commit()
 
+    def clean_exec(_rid: str, cmd: str | list[str], **_kwargs) -> ExecutionOutput:
+        cmd_str = cmd if isinstance(cmd, str) else " ".join(cmd)
+        if "remote get-url origin" in cmd_str:
+            return ExecutionOutput(
+                exit_code=0,
+                stdout="https://github.com/Bvesroy/ucol.git\n",
+                stderr="",
+                duration_sec=0.01,
+            )
+        if "rev-parse --abbrev-ref HEAD" in cmd_str:
+            return ExecutionOutput(
+                exit_code=0,
+                stdout="feat/unapproved-pub\n",
+                stderr="",
+                duration_sec=0.01,
+            )
+        if "status --porcelain" in cmd_str:
+            return ExecutionOutput(exit_code=0, stdout="", stderr="", duration_sec=0.01)
+        if "rev-parse HEAD" in cmd_str:
+            return ExecutionOutput(exit_code=0, stdout="def456\n", stderr="", duration_sec=0.01)
+        return ExecutionOutput(exit_code=0, stdout="", stderr="", duration_sec=0.01)
+
+    adapter.execute.side_effect = clean_exec
+
+    # 1. Missing / unknown approval_id -> rejected
     with pytest.raises(RepositoryPolicyError) as exc_info:
         service.publish_changes(
             db_session,
             ws.workspace_id,
             WorkspacePublishRequest(
                 actor="agent-2",
-                approval_flags=WorkspacePublishApprovalFlags(external_publish_approved=False),
+                approval_id="nonexistent-approval-id",
                 idempotency_key="pub-denied-1",
             ),
             manager=manager,
         )
     assert exc_info.value.code == "publish_approval_required"
-    adapter.execute.assert_not_called()
+    assert not any(" push " in f" {c.args[1]} " for c in adapter.execute.call_args_list)
+
+    # 2. Unconfirmed (status='requested') approval_id -> rejected
+    approval, _ = service.request_publish_approval(
+        db_session,
+        ws.workspace_id,
+        PublishApprovalCreateRequest(
+            actor="agent-2",
+            commit_sha="def456",
+            idempotency_key="apr-unconfirmed-1",
+        ),
+    )
+    with pytest.raises(RepositoryPolicyError) as exc_info2:
+        service.publish_changes(
+            db_session,
+            ws.workspace_id,
+            WorkspacePublishRequest(
+                actor="agent-2",
+                approval_id=approval.approval_id,
+                idempotency_key="pub-denied-2",
+            ),
+            manager=manager,
+        )
+    assert exc_info2.value.code == "approval_requested"
+    assert not any(" push " in f" {c.args[1]} " for c in adapter.execute.call_args_list)
 
 
 # ---------------------------------------------------------------------------

@@ -151,6 +151,11 @@ class Artifact(BaseModel):
     content_type: str
     preview: str | None = None
     content: str | None = None
+    integrity_status: str = "verified"
+    verified_sha256: str | None = None
+    verified_size_bytes: int | None = Field(default=None, ge=0)
+    verified_at: datetime | None = None
+    verification_source: str = "backend_disk_sha256"
     created_at: datetime
 
 

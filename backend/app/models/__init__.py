@@ -9,6 +9,7 @@ from app.models.execution import (
 from app.models.task import Task, TaskStatus
 from app.models.task_event import TaskEvent
 from app.models.workspace import (
+    PublishApprovalModel,
     RepositoryModel,
     WorkspaceAuditEventModel,
     WorkspaceModel,
@@ -25,4 +26,5 @@ __all__ = [
     "RepositoryModel",
     "WorkspaceModel",
     "WorkspaceAuditEventModel",
+    "PublishApprovalModel",
 ]

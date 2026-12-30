@@ -92,8 +92,51 @@ def test_phase3_live_github_smolvm_workspace_lifecycle(
         assert status_resp.dirty is False
         assert status_resp.branch == ws.working_branch
 
+        # Controlled test-file change inside the SmolVM workspace
+        provider.execute(
+            target_profile.resource_id,
+            f"cd {ws.workspace_path} && printf '\\n<!-- phase3_live_check -->\\n' >> README.md",
+            timeout_sec=30,
+        )
+        dirty_status = service.get_status(db_session, ws.workspace_id, manager=live_manager)
+        assert dirty_status.dirty is True
+        assert any(c.path == "README.md" for c in dirty_status.changed_files)
+
         diff_resp = service.get_diff(db_session, ws.workspace_id, manager=live_manager)
-        assert diff_resp.diff == ""
+        assert "phase3_live_check" in diff_resp.diff
+
+        from app.schemas.workspace import (
+            WorkspaceCommitRequest,
+            WorkspacePublishRequest,
+        )
+        from app.security.repo_policy import RepositoryPolicyError
+
+        commit_resp = service.commit_changes(
+            db_session,
+            ws.workspace_id,
+            WorkspaceCommitRequest(
+                message="test: phase3 live smolvm verification",
+                files=["README.md"],
+                actor="agent-1",
+                idempotency_key=f"live-cm-{uuid.uuid4().hex[:8]}",
+            ),
+            manager=live_manager,
+        )
+        assert len(commit_resp.commit_sha) >= 7
+        assert commit_resp.commit_sha != ws.base_commit
+
+        # Unapproved publish must be rejected
+        with pytest.raises(RepositoryPolicyError):
+            service.publish_changes(
+                db_session,
+                ws.workspace_id,
+                WorkspacePublishRequest(
+                    actor="agent-1",
+                    approval_id="unapproved-id",
+                    idempotency_key=f"live-pub-deny-{uuid.uuid4().hex[:8]}",
+                ),
+                manager=live_manager,
+            )
 
         cleanup_resp = service.cleanup_workspace(
             db_session, ws.workspace_id, actor="agent-2", manager=live_manager

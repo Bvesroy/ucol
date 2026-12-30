@@ -29,8 +29,11 @@ class Settings(BaseSettings):
     max_input_length: int = 10000
     max_message_length: int = 4000
     log_level: str = "INFO"
+    approved_admin_ids: Annotated[list[str], NoDecode] = []
+    approved_operator_ids: Annotated[list[str], NoDecode] = []
+    require_server_approver_registry: bool = False
 
-    @field_validator("cors_origins", mode="before")
+    @field_validator("cors_origins", "approved_admin_ids", "approved_operator_ids", mode="before")
     @classmethod
     def _parse_cors_origins(cls, value: Any) -> list[str]:
         if isinstance(value, list):
@@ -81,6 +84,18 @@ class Settings(BaseSettings):
     @property
     def LOG_LEVEL(self) -> str:
         return self.log_level
+
+    @property
+    def APPROVED_ADMIN_IDS(self) -> list[str]:
+        return self.approved_admin_ids
+
+    @property
+    def APPROVED_OPERATOR_IDS(self) -> list[str]:
+        return self.approved_operator_ids
+
+    @property
+    def REQUIRE_SERVER_APPROVER_REGISTRY(self) -> bool:
+        return self.require_server_approver_registry
 
 
 @lru_cache

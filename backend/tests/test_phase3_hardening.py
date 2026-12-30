@@ -19,10 +19,11 @@ from app.providers.base import ExecutionOutput, SandboxProviderAdapter
 from app.providers.smolvm_provider import SmolVMProvider
 from app.schemas.execution import CapabilityStatus, SandboxProfile
 from app.schemas.workspace import (
+    PublishApprovalConfirmRequest,
+    PublishApprovalCreateRequest,
     RepositoryRegisterRequest,
     WorkspaceCommitRequest,
     WorkspaceCreateRequest,
-    WorkspacePublishApprovalFlags,
     WorkspacePublishRequest,
     WorkspaceStatus,
 )
@@ -130,8 +131,9 @@ def test_a1_publish_contract_approval_idempotency_and_failure(
         )
         assert r_resp.status_code in (200, 201)
 
-        from app.api import workspaces as ws_api
-        monkeypatch.setattr(ws_api, "WorkspaceService", lambda mgr=None: WorkspaceService(mgr, workspace_base_dir=str(ws_base)))
+        from app.api.repositories import get_workspace_service
+        ws_service = WorkspaceService(manager, workspace_base_dir=str(ws_base))
+        app.dependency_overrides[get_workspace_service] = lambda: ws_service
 
         w_resp = client.post(
             "/api/v1/workspaces",
@@ -159,15 +161,26 @@ def test_a1_publish_contract_approval_idempotency_and_failure(
         assert c_resp.status_code == 200
         commit_sha = c_resp.json()["commit_sha"]
 
-        # 1. Arbitrary approval_token WITHOUT external_publish_approved=True MUST return 403
+        # 1. Arbitrary approval_token / approval_flags without approval_id -> 422; unknown approval_id -> 403
+        legacy_pub = client.post(
+            f"/api/v1/workspaces/{ws_id}/publish",
+            headers=auth_headers,
+            json={
+                "actor": "agent-2",
+                "approval_flags": {"external_publish_approved": True},
+                "approval_token": "arbitrary-string-token",
+                "idempotency_key": "a1-pub-bad",
+            },
+        )
+        assert legacy_pub.status_code == 422
+
         unapproved = client.post(
             f"/api/v1/workspaces/{ws_id}/publish",
             headers=auth_headers,
             json={
                 "actor": "agent-2",
-                "approval_flags": {"external_publish_approved": False},
-                "approval_token": "arbitrary-string-token",
-                "idempotency_key": "a1-pub-bad",
+                "approval_id": "nonexistent-approval-id",
+                "idempotency_key": "a1-pub-bad-id",
             },
         )
         assert unapproved.status_code == 403
@@ -178,10 +191,32 @@ def test_a1_publish_contract_approval_idempotency_and_failure(
             headers=auth_headers,
             json={
                 "actor": "agent-2",
-                "approval_flags": {"external_publish_approved": True},
+                "approval_id": "some-approval-id",
             },
         )
         assert no_idem.status_code == 422
+
+        # Request & confirm server-side approval
+        apr = client.post(
+            f"/api/v1/workspaces/{ws_id}/approvals",
+            headers=auth_headers,
+            json={"actor": "agent-2", "commit_sha": commit_sha, "idempotency_key": "a1-apr-1"},
+        )
+        assert apr.status_code == 201
+        approval_id = apr.json()["approval_id"]
+        conf = client.post(
+            f"/api/v1/approvals/{approval_id}/confirm",
+            headers=auth_headers,
+            json={
+                "approver_id": "admin-1",
+                "approver_role": "admin",
+                "approval_source": "telegram",
+                "confirmation_ref": "tg-approved-123",
+                "decision": "approved",
+                "commit_sha": commit_sha,
+            },
+        )
+        assert conf.status_code == 200
 
         # 3. Valid approval + idempotency_key -> 200 published (no silent merge to main)
         pub1 = client.post(
@@ -189,8 +224,8 @@ def test_a1_publish_contract_approval_idempotency_and_failure(
             headers=auth_headers,
             json={
                 "actor": "agent-2",
-                "approval_flags": {"external_publish_approved": True},
-                "approval_token": "tg-approved-123",
+                "approval_id": approval_id,
+                "expected_commit_sha": commit_sha,
                 "idempotency_key": "a1-pub-1",
             },
         )
@@ -204,8 +239,8 @@ def test_a1_publish_contract_approval_idempotency_and_failure(
             headers=auth_headers,
             json={
                 "actor": "agent-2",
-                "approval_flags": {"external_publish_approved": True},
-                "approval_token": "tg-approved-123",
+                "approval_id": approval_id,
+                "expected_commit_sha": commit_sha,
                 "idempotency_key": "a1-pub-1",
             },
         )
@@ -230,12 +265,13 @@ def test_a1_publish_contract_approval_idempotency_and_failure(
             headers=auth_headers,
             json={
                 "actor": "agent-2",
-                "approval_flags": {"external_publish_approved": True},
+                "approval_id": approval_id,
                 "idempotency_key": "a1-pub-after-clean",
             },
         )
         assert pub_after_clean.status_code == 409
     finally:
+        app.dependency_overrides.pop(get_workspace_service, None)
         app.dependency_overrides.pop(get_sandbox_manager, None)
 
 
@@ -380,13 +416,34 @@ def test_a2_optin_real_github_test_repo(db_session: Session) -> None:
 
         # Only push to remote if dedicated write repo + token explicitly provided
         if os.environ.get("UCOL_GITHUB_TEST_REPO") and token:
+            apr, _ = svc.request_publish_approval(
+                db_session,
+                ws.workspace_id,
+                PublishApprovalCreateRequest(
+                    actor="agent-1-accept",
+                    commit_sha=commit.commit_sha,
+                    idempotency_key=f"live-apr-{uuid.uuid4().hex[:8]}",
+                ),
+            )
+            confirmed = svc.confirm_publish_approval(
+                db_session,
+                apr.approval_id,
+                PublishApprovalConfirmRequest(
+                    approver_id="admin-1",
+                    approver_role="admin",
+                    approval_source="cli",
+                    confirmation_ref="optin-live-approval",
+                    decision="approved",
+                    commit_sha=commit.commit_sha,
+                ),
+            )
             pub = svc.publish_changes(
                 db_session,
                 ws.workspace_id,
                 WorkspacePublishRequest(
                     actor="agent-1-accept",
-                    approval_flags=WorkspacePublishApprovalFlags(external_publish_approved=True),
-                    approval_token="optin-live-approval",
+                    approval_id=confirmed.approval_id,
+                    expected_commit_sha=commit.commit_sha,
                     idempotency_key=f"live-p-{uuid.uuid4().hex[:8]}",
                 ),
                 token=token,

@@ -11,10 +11,15 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import executions, health, sandboxes, tasks
+from app.api import executions, health, repositories, sandboxes, tasks, workspaces
 from app.config import get_settings
 from app.database import init_db
 from app.security.redaction import PermissionDeniedError
+from app.security.repo_policy import (
+    RepositoryPolicyError,
+    WorkspaceConflictError,
+    WorkspaceNotFoundError,
+)
 from app.services.sandbox_manager import ResourceUnavailableError
 from app.services.state_machine import (
     InvalidStateTransitionError,
@@ -143,6 +148,42 @@ async def resource_unavailable_handler(
     )
 
 
+@app.exception_handler(RepositoryPolicyError)
+async def repository_policy_handler(
+    _request: Request, exc: RepositoryPolicyError
+) -> JSONResponse:
+    return _error_response(
+        status_code=status.HTTP_403_FORBIDDEN,
+        code=exc.code,
+        message=exc.message,
+        details=exc.details,
+    )
+
+
+@app.exception_handler(WorkspaceNotFoundError)
+async def workspace_not_found_handler(
+    _request: Request, exc: WorkspaceNotFoundError
+) -> JSONResponse:
+    return _error_response(
+        status_code=status.HTTP_404_NOT_FOUND,
+        code=exc.code,
+        message=exc.message,
+        details=exc.details,
+    )
+
+
+@app.exception_handler(WorkspaceConflictError)
+async def workspace_conflict_handler(
+    _request: Request, exc: WorkspaceConflictError
+) -> JSONResponse:
+    return _error_response(
+        status_code=status.HTTP_409_CONFLICT,
+        code=exc.code,
+        message=exc.message,
+        details=exc.details,
+    )
+
+
 @app.exception_handler(HTTPException)
 async def http_exception_handler(
     _request: Request, exc: HTTPException
@@ -172,3 +213,5 @@ app.include_router(health.router)
 app.include_router(tasks.router)
 app.include_router(sandboxes.router)
 app.include_router(executions.router)
+app.include_router(repositories.router)
+app.include_router(workspaces.router)

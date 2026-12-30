@@ -30,6 +30,7 @@ class InstaboxProvider(SandboxProviderAdapter):
         self,
         binary_path: str | None = None,
         profiles_dir: str | Path | None = None,
+        profile_id: str | None = None,
     ) -> None:
         self._binary_path = binary_path
         self._profiles_dir = (
@@ -37,6 +38,7 @@ class InstaboxProvider(SandboxProviderAdapter):
             if profiles_dir
             else Path.home() / ".config" / "instabox" / "profiles"
         )
+        self._profile_id = profile_id or os.environ.get("INSTABOX_PROFILE")
 
     def _resolve_binary(self) -> str | None:
         if self._binary_path:
@@ -49,22 +51,30 @@ class InstaboxProvider(SandboxProviderAdapter):
             return str(fallback)
         return None
 
-    def _resolve_profile_key_env(self) -> dict[str, str] | None:
-        """Return a subprocess env with INSTABOX_API_KEY from a local .key profile if needed."""
+    def _resolve_profile_key_env(self, profile_id: str | None = None) -> dict[str, str] | None:
+        """Return a subprocess env with INSTABOX_API_KEY for an explicitly selected profile_id."""
         if os.environ.get("INSTABOX_API_KEY"):
+            return None
+        target_profile = (profile_id or self._profile_id or "").strip()
+        if not target_profile:
+            return None
+        # Reject path traversal or invalid characters in profile_id
+        if "/" in target_profile or "\\" in target_profile or ".." in target_profile:
             return None
         if not self._profiles_dir.exists() or not self._profiles_dir.is_dir():
             return None
-        for entry in sorted(self._profiles_dir.glob("*.key")):
-            try:
-                key_val = entry.read_text(encoding="utf-8").strip()
-            except OSError:
-                continue
-            if key_val:
-                env = os.environ.copy()
-                env["INSTABOX_API_KEY"] = key_val
-                return env
-        return None
+        key_file = (self._profiles_dir / f"{target_profile}.key").resolve()
+        if key_file.parent != self._profiles_dir.resolve() or not key_file.is_file():
+            return None
+        try:
+            key_val = key_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if not key_val:
+            return None
+        env = os.environ.copy()
+        env["INSTABOX_API_KEY"] = key_val
+        return env
 
     def _run_cli(
         self,

@@ -8,6 +8,11 @@ from app.models.execution import (
 )
 from app.models.task import Task, TaskStatus
 from app.models.task_event import TaskEvent
+from app.models.workspace import (
+    RepositoryModel,
+    WorkspaceAuditEventModel,
+    WorkspaceModel,
+)
 
 __all__ = [
     "Task",
@@ -17,4 +22,7 @@ __all__ = [
     "ExecutionEventModel",
     "ArtifactModel",
     "SandboxReservationModel",
+    "RepositoryModel",
+    "WorkspaceModel",
+    "WorkspaceAuditEventModel",
 ]

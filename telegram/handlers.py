@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -15,11 +16,15 @@ from telegram.formatters import (
     format_execution_logs,
     format_execution_status,
     format_pipeline_result,
+    format_publish_result,
+    format_queue_status,
     format_recent_tasks,
+    format_repositories_list,
     format_sandboxes_list,
     format_task_status,
     format_tasks_list,
     format_workers_list,
+    format_workspaces_list,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +59,8 @@ class TelegramHandlers:
         worker_registry: WorkerRegistry | None = None,
         store: ExecutionStore | None = None,
         rate_limiter: RateLimiter | None = None,
+        task_queue: Any | None = None,
+        github_delivery: Any | None = None,
     ) -> None:
         self._settings = settings
         self._backend_client = backend_client
@@ -62,6 +69,8 @@ class TelegramHandlers:
         self._worker_registry = worker_registry
         self._store = store
         self._rate_limiter = rate_limiter
+        self._task_queue = task_queue
+        self._github_delivery = github_delivery
 
     async def _ensure_authorized(self, update: Update) -> bool:
         user = update.effective_user
@@ -136,6 +145,10 @@ class TelegramHandlers:
             "/cancel <task_id> - Cancel active execution\n"
             "/approve <gate_id> [yes|no] - Approve or reject an execution gate\n"
             "/retry <task_id> - Retry a failed task execution\n"
+            "/repos - List approved repositories\n"
+            "/workspaces [task_id] - List allocated workspaces\n"
+            "/publish <task_id> [workspace_id] - Publish workspace branch (approval-gated)\n"
+            "/queue - Show durable task queue and outbox status\n"
             "Send any plain text message to plan a new task."
         )
 
@@ -191,6 +204,191 @@ class TelegramHandlers:
 
         await update.effective_message.reply_text(reply)
 
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
     async def recent_command(
         self,
         update: Update,
@@ -218,6 +416,191 @@ class TelegramHandlers:
         except Exception as exc:
             logger.exception(
                 "Unexpected error listing recent tasks: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
                 redact_secrets(str(exc), self._settings),
             )
             reply = format_error_message(None, str(exc), self._settings)
@@ -332,6 +715,191 @@ class TelegramHandlers:
 
         await update.effective_message.reply_text(reply)
 
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
     async def tasks_command(
         self,
         update: Update,
@@ -358,6 +926,191 @@ class TelegramHandlers:
         except Exception as exc:
             logger.exception(
                 "Unexpected error listing tasks: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
                 redact_secrets(str(exc), self._settings),
             )
             reply = format_error_message(None, str(exc), self._settings)
@@ -392,6 +1145,191 @@ class TelegramHandlers:
 
         await update.effective_message.reply_text(reply)
 
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
     async def sandboxes_command(
         self,
         update: Update,
@@ -415,6 +1353,191 @@ class TelegramHandlers:
         except Exception as exc:
             logger.exception(
                 "Unexpected error listing sandboxes: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
                 redact_secrets(str(exc), self._settings),
             )
             reply = format_error_message(None, str(exc), self._settings)
@@ -462,6 +1585,191 @@ class TelegramHandlers:
 
         await update.effective_message.reply_text(reply)
 
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
     async def artifacts_command(
         self,
         update: Update,
@@ -500,6 +1808,191 @@ class TelegramHandlers:
                 redact_secrets(str(exc), self._settings),
             )
             reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
 
         await update.effective_message.reply_text(reply)
 
@@ -544,6 +2037,191 @@ class TelegramHandlers:
                 redact_secrets(str(exc), self._settings),
             )
             reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
 
         await update.effective_message.reply_text(reply)
 
@@ -653,6 +2331,191 @@ class TelegramHandlers:
 
         await update.effective_message.reply_text(reply)
 
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
     async def poll_answer_handler(
         self,
         update: Update,
@@ -758,5 +2621,190 @@ class TelegramHandlers:
                 redact_secrets(str(exc), self._settings),
             )
             reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def repos_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/repos`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        try:
+            repos = await self._backend_client.list_repositories()
+            reply = format_repositories_list(repos, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing repositories: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def workspaces_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/workspaces [task_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+
+        task_id = self._extract_single_arg(context) or None
+        try:
+            workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+            reply = format_workspaces_list(workspaces, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error listing workspaces: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def publish_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/publish <task_id> [workspace_id]`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None or update.effective_user is None:
+            return
+
+        args = getattr(context, "args", None) or []
+        task_id = str(args[0]).strip() if args else ""
+        if not task_id:
+            await update.effective_message.reply_text(
+                "Usage: /publish <task_id> [workspace_id]"
+            )
+            return
+
+        workspace_id = (
+            str(args[1]).strip() if len(args) > 1 and str(args[1]).strip() else None
+        )
+        actor = str(update.effective_user.id)
+        approval_token = f"tg:{actor}:{update.effective_message.message_id}"
+        approval_flags = {"external_publish_approved": True}
+
+        try:
+            if workspace_id is None:
+                workspaces = await self._backend_client.list_workspaces(task_id=task_id)
+                if not workspaces:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"No workspaces found for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+                first_ws = workspaces[0] if isinstance(workspaces[0], dict) else {}
+                workspace_id = str(
+                    first_ws.get("workspace_id") or first_ws.get("id") or ""
+                )
+                if not workspace_id:
+                    await update.effective_message.reply_text(
+                        format_error_message(
+                            task_id,
+                            f"Could not determine workspace_id for task {task_id}.",
+                            self._settings,
+                        )
+                    )
+                    return
+
+            if self._github_delivery is not None:
+                result = self._github_delivery.execute_publish(
+                    task_id=task_id,
+                    workspace_id=workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                result = await self._backend_client.publish_workspace(
+                    workspace_id,
+                    actor=actor,
+                    approval_flags=approval_flags,
+                    approval_token=approval_token,
+                    idempotency_key=f"pub-{task_id}-{workspace_id}-{update.effective_message.message_id}",
+                )
+
+            if isinstance(result, dict) and "task_id" not in result:
+                result = {**result, "task_id": task_id}
+            reply = format_publish_result(result, self._settings)
+        except BackendClientError as exc:
+            logger.warning(
+                "Backend error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, exc.message, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error publishing workspace %s for task %s: %s",
+                workspace_id,
+                task_id,
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(task_id, str(exc), self._settings)
+
+        await update.effective_message.reply_text(reply)
+
+    async def queue_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/queue`."""
+        if not await self._ensure_authorized_and_rate_limited(update):
+            return
+        if update.effective_message is None:
+            return
+        if self._task_queue is None:
+            await update.effective_message.reply_text(
+                "Task queue is not configured."
+            )
+            return
+
+        try:
+            queue_stats = self._task_queue.get_queue_stats()
+            if inspect.isawaitable(queue_stats):
+                queue_stats = await queue_stats
+            outbox_stats = self._task_queue.get_outbox_stats()
+            if inspect.isawaitable(outbox_stats):
+                outbox_stats = await outbox_stats
+            reply = format_queue_status(queue_stats, outbox_stats, self._settings)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error reading queue status: %s",
+                redact_secrets(str(exc), self._settings),
+            )
+            reply = format_error_message(None, str(exc), self._settings)
 
         await update.effective_message.reply_text(reply)

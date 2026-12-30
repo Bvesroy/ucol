@@ -124,6 +124,23 @@ class SmolVMProvider(SandboxProviderAdapter):
             return []
         return []
 
+    def _probe_subcommand(self, args: list[str], timeout_sec: int = 10) -> CapabilityStatus:
+        """Independently probe a smolvm subcommand capability."""
+        try:
+            proc = self._run_cli(args, timeout_sec=timeout_sec)
+            if proc.returncode == 0:
+                return CapabilityStatus.VERIFIED
+            combined = f"{proc.stdout}\n{proc.stderr}".lower()
+            if "unrecognized subcommand" in combined or "unknown command" in combined:
+                return CapabilityStatus.UNSUPPORTED
+            return CapabilityStatus.TEMPORARILY_UNAVAILABLE
+        except subprocess.TimeoutExpired:
+            return CapabilityStatus.UNKNOWN
+        except FileNotFoundError:
+            return CapabilityStatus.TEMPORARILY_UNAVAILABLE
+        except OSError:
+            return CapabilityStatus.UNKNOWN
+
     def capabilities(self) -> dict[str, CapabilityStatus]:
         binary = self._resolve_binary()
         if not binary:
@@ -133,22 +150,24 @@ class SmolVMProvider(SandboxProviderAdapter):
                 "snapshot": CapabilityStatus.TEMPORARILY_UNAVAILABLE,
                 "ssh": CapabilityStatus.TEMPORARILY_UNAVAILABLE,
             }
-        try:
-            proc = self._run_cli(["--version"], timeout_sec=10)
-            if proc.returncode == 0:
-                return {
-                    "provision": CapabilityStatus.VERIFIED,
-                    "exec": CapabilityStatus.VERIFIED,
-                    "snapshot": CapabilityStatus.VERIFIED,
-                    "ssh": CapabilityStatus.VERIFIED,
-                }
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        # Probe machine listing first to verify hypervisor/CLI runtime health.
+        ls_status = self._probe_subcommand(["machine", "ls", "--json"], timeout_sec=15)
+        if ls_status != CapabilityStatus.VERIFIED:
+            ls_status = self._probe_subcommand(["machine", "ls"], timeout_sec=15)
+
+        if ls_status != CapabilityStatus.VERIFIED:
+            return {
+                "provision": ls_status,
+                "exec": ls_status,
+                "snapshot": CapabilityStatus.UNKNOWN,
+                "ssh": CapabilityStatus.UNKNOWN,
+            }
+
         return {
-            "provision": CapabilityStatus.TEMPORARILY_UNAVAILABLE,
-            "exec": CapabilityStatus.TEMPORARILY_UNAVAILABLE,
-            "snapshot": CapabilityStatus.TEMPORARILY_UNAVAILABLE,
-            "ssh": CapabilityStatus.TEMPORARILY_UNAVAILABLE,
+            "provision": self._probe_subcommand(["machine", "create", "--help"]),
+            "exec": self._probe_subcommand(["machine", "exec", "--help"]),
+            "snapshot": self._probe_subcommand(["machine", "checkpoint", "--help"]),
+            "ssh": self._probe_subcommand(["machine", "ssh-config", "--help"]),
         }
 
     def health_check(self) -> dict[str, Any]:

@@ -20,11 +20,15 @@ from telegram.formatters import (
     format_execution_status,
     format_pipeline_result,
     format_progress_notification,
+    format_publish_result,
+    format_queue_status,
     format_recent_tasks,
+    format_repositories_list,
     format_sandboxes_list,
     format_task_status,
     format_tasks_list,
     format_workers_list,
+    format_workspaces_list,
 )
 from telegram.handlers import TelegramHandlers
 
@@ -590,5 +594,242 @@ def test_phase2_formatters_and_build_application(make_settings: Any) -> None:
         "cancel",
         "approve",
         "retry",
+        "repos",
+        "workspaces",
+        "publish",
+        "queue",
     ):
+        assert expected in registered_commands
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "handler_name",
+    [
+        "repos_command",
+        "workspaces_command",
+        "publish_command",
+        "queue_command",
+    ],
+)
+async def test_unauthorized_user_rejected_on_phase3_handlers(
+    handler_name: str,
+    make_settings: Any,
+) -> None:
+    settings = make_settings(telegram_allowed_user_ids=[111222])
+    backend_client = SimpleNamespace(
+        list_repositories=AsyncMock(),
+        list_workspaces=AsyncMock(),
+        publish_workspace=AsyncMock(),
+    )
+    pipeline = SimpleNamespace(run=AsyncMock())
+    task_queue = SimpleNamespace(
+        get_queue_stats=lambda: {"queued": 0},
+        get_outbox_stats=lambda: {"pending": 0},
+    )
+    github_delivery = SimpleNamespace(execute_publish=AsyncMock())
+    handlers = TelegramHandlers(
+        settings,
+        backend_client,  # type: ignore[arg-type]
+        pipeline,  # type: ignore[arg-type]
+        task_queue=task_queue,
+        github_delivery=github_delivery,
+    )
+
+    update = _make_update(user_id=999999)
+    context = _make_context(args=["task-1", "ws-1"])
+
+    await getattr(handlers, handler_name)(update, context)
+
+    update.effective_message.reply_text.assert_awaited_once()
+    assert "Unauthorized" in update.effective_message.reply_text.call_args.args[0]
+    backend_client.list_repositories.assert_not_called()
+    backend_client.list_workspaces.assert_not_called()
+    backend_client.publish_workspace.assert_not_called()
+    github_delivery.execute_publish.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_phase3_commands_and_rate_limiting(make_settings: Any) -> None:
+    settings = make_settings(
+        telegram_allowed_user_ids=[111222],
+        internal_api_token="secret-p3-tok",
+        rate_limit_per_minute=20,
+    )
+    backend_client = SimpleNamespace(
+        list_repositories=AsyncMock(
+            return_value=[
+                {
+                    "repo_id": "ucol",
+                    "name": "Bvesroy/ucol",
+                    "host": "github.com",
+                    "default_branch": "main",
+                    "active": True,
+                    "requires_publish_approval": True,
+                }
+            ]
+        ),
+        list_workspaces=AsyncMock(
+            return_value=[
+                {
+                    "workspace_id": "ws-1",
+                    "task_id": "task-1",
+                    "repo_id": "ucol",
+                    "working_branch": "feat/p3",
+                    "status": "committed",
+                    "head_commit": "abc123456789",
+                }
+            ]
+        ),
+        publish_workspace=AsyncMock(
+            return_value={
+                "workspace_id": "ws-1",
+                "repo_id": "ucol",
+                "branch": "feat/p3",
+                "commit_sha": "abc123456789",
+                "remote_ref": "refs/heads/feat/p3",
+                "status": "published",
+            }
+        ),
+    )
+    pipeline = SimpleNamespace(run=AsyncMock())
+    task_queue = SimpleNamespace(
+        get_queue_stats=lambda: {
+            "queued": 2,
+            "in_flight": 1,
+            "completed": 5,
+            "dead_letter": 0,
+        },
+        get_outbox_stats=lambda: {"pending": 1, "delivered": 4, "failed": 0},
+    )
+    github_delivery = SimpleNamespace(
+        execute_publish=AsyncMock(
+            return_value={
+                "workspace_id": "ws-1",
+                "repo_id": "ucol",
+                "branch": "feat/p3",
+                "commit_sha": "abc123456789",
+                "remote_ref": "refs/heads/feat/p3",
+                "status": "published",
+            }
+        )
+    )
+    rate_limiter = RateLimiter(rate_limit_per_minute=20)
+    handlers = TelegramHandlers(
+        settings,
+        backend_client,  # type: ignore[arg-type]
+        pipeline,  # type: ignore[arg-type]
+        rate_limiter=rate_limiter,
+        task_queue=task_queue,
+        github_delivery=github_delivery,
+    )
+
+    # /repos
+    upd_repos = _make_update(user_id=111222)
+    await handlers.repos_command(upd_repos, _make_context())
+    repos_reply = upd_repos.effective_message.reply_text.call_args.args[0]
+    assert "REPOSITORIES:" in repos_reply
+    assert "ucol" in repos_reply
+
+    # /workspaces [task_id]
+    upd_ws = _make_update(user_id=111222)
+    await handlers.workspaces_command(upd_ws, _make_context(args=["task-1"]))
+    backend_client.list_workspaces.assert_awaited_once_with(task_id="task-1")
+    ws_reply = upd_ws.effective_message.reply_text.call_args.args[0]
+    assert "WORKSPACES:" in ws_reply
+    assert "ws-1" in ws_reply
+
+    # /publish without args
+    upd_pub_empty = _make_update(user_id=111222)
+    await handlers.publish_command(upd_pub_empty, _make_context(args=[]))
+    assert "Usage: /publish" in upd_pub_empty.effective_message.reply_text.call_args.args[0]
+
+    # /publish <task_id> <workspace_id> via github_delivery
+    upd_pub = _make_update(user_id=111222)
+    await handlers.publish_command(upd_pub, _make_context(args=["task-1", "ws-1"]))
+    github_delivery.execute_publish.assert_awaited_once()
+    pub_reply = upd_pub.effective_message.reply_text.call_args.args[0]
+    assert "PUBLISH STATUS: published" in pub_reply
+    assert "Auto-merge is disabled" in pub_reply
+
+    # /publish <task_id> fallback without github_delivery (resolves workspace_id)
+    handlers_fallback = TelegramHandlers(
+        settings,
+        backend_client,  # type: ignore[arg-type]
+        pipeline,  # type: ignore[arg-type]
+    )
+    upd_pub_fb = _make_update(user_id=111222)
+    await handlers_fallback.publish_command(upd_pub_fb, _make_context(args=["task-1"]))
+    backend_client.publish_workspace.assert_awaited_once()
+    pub_fb_reply = upd_pub_fb.effective_message.reply_text.call_args.args[0]
+    assert "PUBLISH STATUS: published" in pub_fb_reply
+    assert "human review" in pub_fb_reply.lower()
+
+    # /queue
+    upd_queue = _make_update(user_id=111222)
+    await handlers.queue_command(upd_queue, _make_context())
+    queue_reply = upd_queue.effective_message.reply_text.call_args.args[0]
+    assert "TASK QUEUE:" in queue_reply
+    assert "queued: 2" in queue_reply
+    assert "OUTBOX:" in queue_reply
+    assert "pending: 1" in queue_reply
+
+
+def test_phase3_formatters_and_redaction(make_settings: Any) -> None:
+    secret_tok = "super-secret-p3-token"
+    settings = make_settings(
+        telegram_bot_token="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11",
+        internal_api_token=secret_tok,
+    )
+
+    assert "No repositories found" in format_repositories_list([], settings)
+    assert "No workspaces found" in format_workspaces_list([], settings)
+
+    repos_msg = format_repositories_list(
+        [{"repo_id": "r1", "name": f"org/repo-{secret_tok}"}],
+        settings,
+    )
+    assert secret_tok not in repos_msg
+    assert "[REDACTED]" in repos_msg
+
+    ws_msg = format_workspaces_list(
+        [{"workspace_id": "ws-1", "task_id": "t1", "repo_id": "r1", "working_branch": f"feat/{secret_tok}"}],
+        settings,
+    )
+    assert secret_tok not in ws_msg
+    assert "[REDACTED]" in ws_msg
+
+    pub_msg = format_publish_result(
+        {
+            "workspace_id": "ws-1",
+            "repo_id": "r1",
+            "branch": "feat/ok",
+            "status": "published",
+            "message": f"token={secret_tok}",
+        },
+        settings,
+    )
+    assert secret_tok not in pub_msg
+    assert "[REDACTED]" in pub_msg
+    assert "Auto-merge is disabled" in pub_msg
+    assert "human review" in pub_msg.lower()
+
+    q_msg = format_queue_status({"queued": 3, "in_flight": 1}, {"pending": 2}, settings)
+    assert "queued: 3" in q_msg
+    assert "pending: 2" in q_msg
+
+    app = build_application(
+        settings,
+        backend_client=SimpleNamespace(),  # type: ignore[arg-type]
+        pipeline=SimpleNamespace(),  # type: ignore[arg-type]
+        task_queue=SimpleNamespace(),
+        github_delivery=SimpleNamespace(),
+    )
+    registered_commands: set[str] = set()
+    for handler_list in app.handlers.values():
+        for h in handler_list:
+            cmds = getattr(h, "commands", None)
+            if cmds:
+                registered_commands.update(cmds)
+    for expected in ("repos", "workspaces", "publish", "queue"):
         assert expected in registered_commands

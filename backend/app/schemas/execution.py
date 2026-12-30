@@ -101,6 +101,8 @@ class ExecutionTask(BaseModel):
     instructions: str = Field(min_length=1, max_length=32000)
     worker_type: WorkerType = WorkerType.OPENCODE
     repo_url: str | None = Field(default=None, max_length=2048)
+    workspace_id: str | None = Field(default=None, max_length=64)
+    repo_id: str | None = Field(default=None, max_length=128)
     working_dir: str = Field(default="/workspace", min_length=1, max_length=1024)
     required_tools: list[str] = Field(default_factory=list)
     tool_permissions: list[ToolPermission] = Field(default_factory=list)

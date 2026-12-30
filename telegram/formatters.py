@@ -444,3 +444,124 @@ def format_progress_notification(
         lines.append(f"NEXT: Use /approve {data['gate_id']} yes|no")
 
     return _truncate_for_telegram(_sanitize("\n".join(lines), settings))
+
+
+def format_repositories_list(
+    repos: list[Any],
+    settings: AgentRuntimeSettings | None = None,
+) -> str:
+    """Format approved repositories for `/repos`."""
+    if not repos:
+        return "No repositories found."
+
+    lines = ["REPOSITORIES:"]
+    for idx, raw_repo in enumerate(repos, start=1):
+        r = _as_dict(raw_repo)
+        repo_id = str(r.get("repo_id") or r.get("id") or "N/A")
+        name = str(r.get("name") or repo_id)
+        host = str(r.get("host") or "github.com")
+        default_branch = str(r.get("default_branch") or "main")
+        active = r.get("active", True)
+        requires_approval = r.get("requires_publish_approval", True)
+        status_str = "active" if active else "inactive"
+        approval_str = "approval_required" if requires_approval else "no_approval"
+        lines.append(
+            f"{idx}. {repo_id} ({name}) | host={host} | default={default_branch} | {status_str} | {approval_str}"
+        )
+
+    return _truncate_for_telegram(_sanitize("\n".join(lines), settings))
+
+
+def format_workspaces_list(
+    workspaces: list[Any],
+    settings: AgentRuntimeSettings | None = None,
+) -> str:
+    """Format allocated workspaces for `/workspaces`."""
+    if not workspaces:
+        return "No workspaces found."
+
+    lines = ["WORKSPACES:"]
+    for idx, raw_ws in enumerate(workspaces, start=1):
+        ws = _as_dict(raw_ws)
+        ws_id = str(ws.get("workspace_id") or ws.get("id") or "N/A")
+        task_id = str(ws.get("task_id") or "N/A")
+        repo_id = str(ws.get("repo_id") or "N/A")
+        branch = str(ws.get("working_branch") or ws.get("branch") or "N/A")
+        status = str(ws.get("status") or "unknown")
+        head = str(ws.get("head_commit") or "")
+        head_short = f" | head={head[:10]}" if head else ""
+        lines.append(
+            f"{idx}. [{status}] {ws_id} | repo={repo_id} | branch={branch} | task={task_id}{head_short}"
+        )
+
+    return _truncate_for_telegram(_sanitize("\n".join(lines), settings))
+
+
+def format_publish_result(
+    result: Any,
+    settings: AgentRuntimeSettings | None = None,
+) -> str:
+    """Format a workspace publish result, explicitly noting auto-merge is disabled."""
+    data = _as_dict(result)
+    ws_id = str(data.get("workspace_id") or "N/A")
+    task_id = data.get("task_id")
+    repo_id = str(data.get("repo_id") or "N/A")
+    branch = str(data.get("branch") or data.get("working_branch") or "N/A")
+    commit_sha = str(data.get("commit_sha") or "N/A")
+    remote_ref = str(data.get("remote_ref") or "N/A")
+    status = str(data.get("status") or "unknown")
+
+    lines: list[str] = []
+    if task_id:
+        lines.append(f"TASK: {task_id}")
+    lines.extend(
+        [
+            f"WORKSPACE: {ws_id}",
+            f"REPO: {repo_id}",
+            f"BRANCH: {branch}",
+            f"COMMIT: {commit_sha}",
+            f"REMOTE REF: {remote_ref}",
+            f"PUBLISH STATUS: {status}",
+        ]
+    )
+    if data.get("pr_url"):
+        lines.append(f"PR: {data['pr_url']}")
+    if data.get("message"):
+        lines.append(f"DETAIL: {data['message']}")
+    if data.get("error"):
+        lines.append(f"ERROR: {data['error']}")
+    lines.append(
+        "NOTE: Auto-merge is disabled. PR requires human review and manual merge."
+    )
+
+    return _truncate_for_telegram(_sanitize("\n".join(lines), settings))
+
+
+def format_queue_status(
+    queue_stats: dict[str, Any] | None,
+    outbox_stats: dict[str, Any] | None,
+    settings: AgentRuntimeSettings | None = None,
+) -> str:
+    """Format durable task queue and outbox statistics for `/queue`."""
+    q = _as_dict(queue_stats) if queue_stats is not None else {}
+    o = _as_dict(outbox_stats) if outbox_stats is not None else {}
+
+    lines = ["TASK QUEUE:"]
+    if q:
+        standard_keys = ("queued", "in_flight", "completed", "dead_letter")
+        for key in standard_keys:
+            lines.append(f"- {key}: {q.get(key, 0)}")
+        for key, val in q.items():
+            if key not in standard_keys:
+                lines.append(f"- {key}: {val}")
+    else:
+        lines.append("- Unavailable")
+
+    lines.append("OUTBOX:")
+    if o:
+        for key, val in o.items():
+            lines.append(f"- {key}: {val}")
+    else:
+        lines.append("- Unavailable")
+
+    return _truncate_for_telegram(_sanitize("\n".join(lines), settings))

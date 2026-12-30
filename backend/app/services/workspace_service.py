@@ -503,12 +503,40 @@ class WorkspaceService:
             created_at=now,
             updated_at=now,
         )
-        db.add(workspace)
-        db.commit()
-        db.refresh(workspace)
+        try:
+            db.add(workspace)
+            db.commit()
+            db.refresh(workspace)
+        except IntegrityError:
+            db.rollback()
+            existing = (
+                db.execute(
+                    select(WorkspaceModel).where(
+                        WorkspaceModel.idempotency_key == payload.idempotency_key
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if existing is not None:
+                return _to_workspace_response(existing), False
+            raise
 
         git_env = build_scoped_git_env(token)
         secrets = [token] if token else None
+        clone_cmd = ["git"]
+        if not is_local_repo:
+            clone_cmd.extend(
+                [
+                    "-c",
+                    "http.followRedirects=false",
+                    "-c",
+                    "protocol.file.allow=never",
+                    "-c",
+                    "protocol.ext.allow=never",
+                ]
+            )
+        clone_cmd.extend(["clone", normalized_url, workspace_path])
         try:
             allocate_fn = getattr(provider, "allocate", None)
             if callable(allocate_fn):
@@ -521,7 +549,7 @@ class WorkspaceService:
             self._run_sandbox_cmd(
                 provider,
                 resource_id,
-                ["git", "clone", normalized_url, workspace_path],
+                clone_cmd,
                 env=git_env,
                 extra_secrets=secrets,
             )
@@ -546,6 +574,12 @@ class WorkspaceService:
             )
             head_sha = rev_out.stdout.strip()
         except Exception as exc:
+            # Clean up any partial workspace directory left in the sandbox on failed provisioning
+            try:
+                if workspace_path.startswith(f"{self._workspace_base_dir}/"):
+                    self._run_sandbox_cmd(provider, resource_id, ["rm", "-rf", workspace_path])
+            except Exception:
+                pass
             workspace.status = WorkspaceStatus.FAILED.value
             workspace.error = {
                 "code": getattr(exc, "code", "workspace_clone_failed"),
@@ -944,18 +978,41 @@ class WorkspaceService:
         git_env = build_scoped_git_env(token)
         secrets = [token] if token else None
         remote_ref = f"refs/heads/{working_branch}"
-        self._run_sandbox_cmd(
-            provider,
-            resource_id,
-            ["git", "-C", workspace.workspace_path, "push", "origin", f"HEAD:{remote_ref}"],
-            env=git_env,
-            extra_secrets=secrets,
-        )
-        commit_sha = self._run_sandbox_cmd(
-            provider,
-            resource_id,
-            ["git", "-C", workspace.workspace_path, "rev-parse", "HEAD"],
-        ).stdout.strip()
+        try:
+            self._run_sandbox_cmd(
+                provider,
+                resource_id,
+                [
+                    "git",
+                    "-C",
+                    workspace.workspace_path,
+                    "-c",
+                    "http.followRedirects=false",
+                    "push",
+                    "origin",
+                    f"HEAD:{remote_ref}",
+                ],
+                env=git_env,
+                extra_secrets=secrets,
+            )
+            commit_sha = self._run_sandbox_cmd(
+                provider,
+                resource_id,
+                ["git", "-C", workspace.workspace_path, "rev-parse", "HEAD"],
+            ).stdout.strip()
+        except Exception as exc:
+            self._record_audit_event(
+                db,
+                workspace,
+                operation="publish_failed",
+                actor=payload.actor,
+                message=scrub_git_output(str(exc), extra_secrets=secrets),
+                approval_granted=True,
+                commit_sha=workspace.head_commit,
+                idempotency_key=f"fail:{payload.idempotency_key}",
+            )
+            db.commit()
+            raise
 
         workspace.head_commit = commit_sha
         workspace.status = WorkspaceStatus.PUBLISHED.value

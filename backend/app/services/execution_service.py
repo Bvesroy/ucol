@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import logging
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -153,6 +154,13 @@ def _persist_artifacts(
         if isinstance(content_bytes, str):
             content_bytes = content_bytes.encode("utf-8", errors="replace")
         target_path.write_bytes(content_bytes)
+        actual_sha256 = hashlib.sha256(content_bytes).hexdigest()
+        declared_sha256 = str(getattr(item, "sha256", "") or "").strip().lower()
+        if declared_sha256 and declared_sha256 != actual_sha256:
+            target_path.unlink(missing_ok=True)
+            raise ValueError(
+                f"Artifact SHA-256 mismatch for {rel_path}: declared={declared_sha256}, actual={actual_sha256}"
+            )
 
         content_type = str(
             getattr(item, "content_type", "application/octet-stream")
@@ -174,8 +182,8 @@ def _persist_artifacts(
             session_id=session_id,
             task_id=task_id,
             path=str(getattr(item, "path", rel_path.as_posix())),
-            sha256=str(getattr(item, "sha256", "")),
-            size_bytes=int(getattr(item, "size_bytes", len(content_bytes))),
+            sha256=actual_sha256,
+            size_bytes=len(content_bytes),
             content_type=content_type,
             preview=preview,
             content=text_content,
@@ -653,8 +661,19 @@ def list_artifacts(db: Session, session_id: str) -> list[Artifact]:
     return [Artifact.model_validate(row) for row in rows]
 
 
+def verify_artifact_integrity(session_id: str, row: ArtifactModel) -> bool:
+    """Verify recorded SHA-256 and size against the actual artifact bytes on disk."""
+    rel_path = _safe_artifact_relpath(row.path)
+    target_path = ARTIFACTS_BASE_DIR / session_id / rel_path
+    if not target_path.is_file():
+        return False
+    disk_bytes = target_path.read_bytes()
+    actual_sha256 = hashlib.sha256(disk_bytes).hexdigest()
+    return actual_sha256 == (row.sha256 or "").lower() and len(disk_bytes) == row.size_bytes
+
+
 def get_artifact(db: Session, session_id: str, artifact_id: str) -> Artifact:
-    """Fetch a single artifact for an execution session."""
+    """Fetch a single artifact for an execution session and verify on-disk integrity if present."""
     _get_session_or_raise(db, session_id)
     row = db.execute(
         select(ArtifactModel).where(
@@ -666,6 +685,12 @@ def get_artifact(db: Session, session_id: str, artifact_id: str) -> Artifact:
         raise TaskNotFoundError(
             artifact_id,
             message=f"Artifact '{artifact_id}' not found for session '{session_id}'",
+        )
+    rel_path = _safe_artifact_relpath(row.path)
+    target_path = ARTIFACTS_BASE_DIR / session_id / rel_path
+    if target_path.is_file() and not verify_artifact_integrity(session_id, row):
+        raise ValueError(
+            f"Artifact integrity check failed for '{artifact_id}' in session '{session_id}'"
         )
     return Artifact.model_validate(row)
 

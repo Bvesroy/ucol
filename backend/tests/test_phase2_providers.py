@@ -58,6 +58,13 @@ def test_smolvm_provider_discover_json_and_capabilities(tmp_path: Path) -> None:
             return _completed(0, "smolvm 0.5.0\n")
         if args == ["machine", "ls", "--json"]:
             return _completed(0, json.dumps(machines))
+        if args in (
+            ["machine", "create", "--help"],
+            ["machine", "exec", "--help"],
+            ["machine", "checkpoint", "--help"],
+            ["machine", "ssh-config", "--help"],
+        ):
+            return _completed(0, "usage: smolvm\n")
         raise AssertionError(f"Unexpected args: {args}")
 
     with patch.object(provider, "_run_cli", side_effect=fake_run):

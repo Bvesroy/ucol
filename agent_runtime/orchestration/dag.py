@@ -45,6 +45,8 @@ class DependencyGraphEngine:
                 dependencies=list(plan_task.dependencies),
                 required_tools=list(plan_task.required_tools),
                 acceptance_criteria=list(plan_task.acceptance_criteria),
+                repo_id=str(getattr(plan_task, "repo_id", "") or ""),
+                workspace_id=str(getattr(plan_task, "workspace_id", "") or ""),
             )
             for plan_task in plan.tasks
         ]
@@ -210,6 +212,21 @@ class DependencyGraphEngine:
             else:
                 nodes_by_id[node.subtask_id] = node
         eligible: list[SubtaskNode] = []
+        active_writable_workspaces: set[str] = {
+            nodes_by_id[rid].workspace_id
+            for rid in running_ids
+            if rid in nodes_by_id
+            and nodes_by_id[rid].workspace_id
+            and nodes_by_id[rid].operation_class != "read_only"
+        }
+        active_writable_repos_no_ws: set[str] = {
+            nodes_by_id[rid].repo_id
+            for rid in running_ids
+            if rid in nodes_by_id
+            and nodes_by_id[rid].repo_id
+            and not nodes_by_id[rid].workspace_id
+            and nodes_by_id[rid].operation_class != "read_only"
+        }
 
         for node in nodes:
             if node.subtask_id in completed_ids or node.subtask_id in running_ids:
@@ -223,7 +240,19 @@ class DependencyGraphEngine:
             ):
                 continue
 
+            is_writable = node.operation_class != "read_only"
+            if is_writable and node.workspace_id:
+                if node.workspace_id in active_writable_workspaces:
+                    continue
+            elif is_writable and node.repo_id:
+                if node.repo_id in active_writable_repos_no_ws:
+                    continue
+
             eligible.append(node)
+            if is_writable and node.workspace_id:
+                active_writable_workspaces.add(node.workspace_id)
+            elif is_writable and node.repo_id:
+                active_writable_repos_no_ws.add(node.repo_id)
             if len(eligible) >= available_slots:
                 break
 

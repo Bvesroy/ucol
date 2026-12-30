@@ -1,4 +1,4 @@
-"""External integrations for Phase 3: Plane, n8n, and approval-gated GitHub delivery."""
+"""External integrations for Phase 3: Plane, n8n, outbox dispatcher, and GitHub delivery."""
 
 from agent_runtime.integrations.github_delivery import (
     GitHubDeliveryError,
@@ -10,6 +10,7 @@ from agent_runtime.integrations.n8n import (
     N8nClientError,
     N8nIntegrationHook,
 )
+from agent_runtime.integrations.outbox_dispatcher import OutboxDispatcher
 from agent_runtime.integrations.plane import (
     PlaneClient,
     PlaneClientError,
@@ -22,6 +23,7 @@ __all__ = [
     "N8nClient",
     "N8nClientError",
     "N8nIntegrationHook",
+    "OutboxDispatcher",
     "PlaneClient",
     "PlaneClientError",
     "PlaneIntegrationHook",

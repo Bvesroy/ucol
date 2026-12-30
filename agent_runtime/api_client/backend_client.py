@@ -561,39 +561,181 @@ class BackendClient:
         data = await self._request("GET", "/api/v1/workspaces", params=params)
         return self._extract_list(data, ("workspaces", "items"), "list_workspaces")
 
+    async def get_workspace_status(self, workspace_id: str) -> dict[str, Any]:
+        """Fetch git status for a workspace via GET /api/v1/workspaces/{workspace_id}/status."""
+        resp = await self._request("GET", f"/api/v1/workspaces/{workspace_id}/status")
+        return self._ensure_dict(
+            resp, f"GET /api/v1/workspaces/{workspace_id}/status"
+        )
+
     async def get_workspace_diff(self, workspace_id: str) -> dict[str, Any]:
         """Fetch secret-redacted git diff via GET /api/v1/workspaces/{workspace_id}/diff."""
         resp = await self._request("GET", f"/api/v1/workspaces/{workspace_id}/diff")
         return self._ensure_dict(resp, f"GET /api/v1/workspaces/{workspace_id}/diff")
+
+    async def commit_workspace(
+        self,
+        workspace_id: str,
+        *,
+        message: str,
+        files: list[str] | None = None,
+        actor: str = "agent-2",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Stage and commit changes in a workspace via POST /api/v1/workspaces/{workspace_id}/commit."""
+        resolved_key = idempotency_key or f"commit-{workspace_id}-{actor}"
+        payload: dict[str, Any] = {
+            "message": message,
+            "files": list(files) if files is not None else [],
+            "actor": actor,
+            "idempotency_key": resolved_key,
+        }
+        resp = await self._request(
+            "POST", f"/api/v1/workspaces/{workspace_id}/commit", json=payload
+        )
+        return self._ensure_dict(
+            resp, f"POST /api/v1/workspaces/{workspace_id}/commit"
+        )
+
+    async def get_workspace_events(
+        self,
+        workspace_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List audit events for a workspace via GET /api/v1/workspaces/{workspace_id}/events."""
+        data = await self._request(
+            "GET",
+            f"/api/v1/workspaces/{workspace_id}/events",
+            params={"limit": limit},
+        )
+        return self._extract_list(
+            data, ("events", "items"), "get_workspace_events"
+        )
 
     async def cleanup_workspace(self, workspace_id: str) -> dict[str, Any]:
         """Clean up an isolated workspace via POST /api/v1/workspaces/{workspace_id}/cleanup."""
         resp = await self._request("POST", f"/api/v1/workspaces/{workspace_id}/cleanup")
         return self._ensure_dict(resp, f"POST /api/v1/workspaces/{workspace_id}/cleanup")
 
+    async def request_workspace_approval(
+        self,
+        workspace_id: str,
+        *,
+        task_id: str = "",
+        repo_id: str = "",
+        branch: str = "",
+        commit_sha: str | None = None,
+        requested_by: str = "agent-2",
+        actor: str | None = None,
+        ttl_sec: int = 600,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Request a trusted publish approval via POST /api/v1/workspaces/{workspace_id}/approvals."""
+        resolved_actor = actor or requested_by or "agent-2"
+        resolved_key = idempotency_key or (
+            f"apr-req-{workspace_id}-{commit_sha or 'head'}"
+        )
+        payload: dict[str, Any] = {
+            "actor": resolved_actor,
+            "ttl_sec": ttl_sec,
+            "idempotency_key": resolved_key,
+        }
+        if commit_sha is not None:
+            payload["commit_sha"] = commit_sha
+        resp = await self._request(
+            "POST", f"/api/v1/workspaces/{workspace_id}/approvals", json=payload
+        )
+        return self._ensure_dict(
+            resp, f"POST /api/v1/workspaces/{workspace_id}/approvals"
+        )
+
+    async def confirm_approval(
+        self,
+        approval_id: str,
+        *,
+        approver_id: str,
+        approver_role: str,
+        approval_source: str = "telegram",
+        confirmation_message_id: str | None = None,
+        confirmation_ref: str | None = None,
+        commit_sha: str | None = None,
+        decision: str = "approved",
+    ) -> dict[str, Any]:
+        """Confirm or reject a publish approval via POST /api/v1/approvals/{approval_id}/confirm."""
+        resolved_ref = confirmation_ref or confirmation_message_id or f"ref-{approval_id}"
+        payload: dict[str, Any] = {
+            "approver_id": approver_id,
+            "approver_role": approver_role,
+            "approval_source": approval_source,
+            "confirmation_ref": resolved_ref,
+            "decision": decision,
+        }
+        if commit_sha is not None:
+            payload["commit_sha"] = commit_sha
+        resp = await self._request(
+            "POST", f"/api/v1/approvals/{approval_id}/confirm", json=payload
+        )
+        return self._ensure_dict(
+            resp, f"POST /api/v1/approvals/{approval_id}/confirm"
+        )
+
+    async def revoke_approval(
+        self,
+        approval_id: str,
+        *,
+        actor: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Revoke a publish approval via POST /api/v1/approvals/{approval_id}/revoke."""
+        payload: dict[str, Any] = {
+            "actor": actor,
+            "reason": reason,
+        }
+        resp = await self._request(
+            "POST", f"/api/v1/approvals/{approval_id}/revoke", json=payload
+        )
+        return self._ensure_dict(
+            resp, f"POST /api/v1/approvals/{approval_id}/revoke"
+        )
+
+    async def get_approval(self, approval_id: str) -> dict[str, Any]:
+        """Fetch a publish approval via GET /api/v1/approvals/{approval_id}."""
+        resp = await self._request("GET", f"/api/v1/approvals/{approval_id}")
+        return self._ensure_dict(resp, f"GET /api/v1/approvals/{approval_id}")
+
+    async def list_workspace_approvals(
+        self, workspace_id: str
+    ) -> list[dict[str, Any]]:
+        """List publish approvals for a workspace via GET /api/v1/workspaces/{workspace_id}/approvals."""
+        data = await self._request(
+            "GET", f"/api/v1/workspaces/{workspace_id}/approvals"
+        )
+        return self._extract_list(
+            data, ("approvals", "items"), "list_workspace_approvals"
+        )
+
     async def publish_workspace(
         self,
         workspace_id: str,
         *,
+        approval_id: str,
         actor: str = "agent-2",
-        approval_flags: dict[str, Any] | None = None,
-        approval_token: str | None = None,
-        idempotency_key: str | None = None,
+        idempotency_key: str,
+        expected_commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Publish a workspace branch via POST /api/v1/workspaces/{workspace_id}/publish."""
-        resolved_flags = (
-            dict(approval_flags)
-            if approval_flags is not None
-            else {"external_publish_approved": False}
-        )
-        resolved_key = idempotency_key or f"pub-{workspace_id}-{actor}"
+        if not approval_id or not approval_id.strip():
+            raise ValueError("approval_id must be provided")
+        if not idempotency_key or not idempotency_key.strip():
+            raise ValueError("idempotency_key must be provided")
         payload: dict[str, Any] = {
+            "approval_id": approval_id,
             "actor": actor,
-            "approval_flags": resolved_flags,
-            "idempotency_key": resolved_key,
+            "idempotency_key": idempotency_key,
         }
-        if approval_token is not None:
-            payload["approval_token"] = approval_token
+        if expected_commit_sha is not None:
+            payload["expected_commit_sha"] = expected_commit_sha
         resp = await self._request(
             "POST", f"/api/v1/workspaces/{workspace_id}/publish", json=payload
         )

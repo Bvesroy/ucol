@@ -20,6 +20,7 @@ from agent_runtime.execution.schemas import (
     ExecutionResult,
     ExecutionSession,
     ExecutionTask,
+    RepoEvidence,
     SandboxProfile,
     SubtaskNode,
     ToolPermission,
@@ -37,6 +38,7 @@ from agent_runtime.orchestration.feedback import (
     PlannerFeedbackLoop,
     ReplanLimitExceededError,
 )
+from agent_runtime.orchestration.multi_repo import MultiRepoCoordinator
 from agent_runtime.orchestration.store import ExecutionStore
 from agent_runtime.qa.verifier import IndependentQAAgent
 from agent_runtime.recovery.manager import RecoveryManager
@@ -107,6 +109,7 @@ class ExecutionOrchestrator:
         feedback_loop: PlannerFeedbackLoop | None = None,
         metrics_collector: MetricsCollector | None = None,
         notifier: Any | None = None,
+        multi_repo: MultiRepoCoordinator | None = None,
     ) -> None:
         self.settings = settings
         self.backend_client = backend_client
@@ -125,6 +128,7 @@ class ExecutionOrchestrator:
         self.feedback_loop = feedback_loop
         self.metrics_collector = metrics_collector or MetricsCollector()
         self.notifier = notifier
+        self.multi_repo = multi_repo or MultiRepoCoordinator()
 
     # ------------------------------------------------------------------
     # Public orchestration API
@@ -139,6 +143,7 @@ class ExecutionOrchestrator:
         auto_approve: bool = False,
         accept_partial: bool = False,
         poll_interval_sec: float = 0.1,
+        repo_branches: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Execute or resume a task DAG through scheduling, execution, QA, and recovery."""
         self.store.init_db()
@@ -149,6 +154,7 @@ class ExecutionOrchestrator:
 
         if existing_run is not None and existing_subtasks:
             self.store.update_run_status(task_id, "running")
+            nodes = existing_subtasks
         else:
             nodes = self.dag_engine.decompose_plan(task_id, resolved_plan)
             self.dag_engine.validate_dag(nodes)
@@ -159,6 +165,41 @@ class ExecutionOrchestrator:
                 owner_user_id=owner_user_id,
             )
             self.store.upsert_subtasks(task_id, nodes)
+
+        resolved_repo_branches = self._extract_repo_branches(
+            task_id=task_id,
+            plan=resolved_plan,
+            nodes=nodes,
+            explicit_repo_branches=repo_branches,
+        )
+        allocations: dict[str, dict[str, Any]] = {}
+        if resolved_repo_branches:
+            await self.multi_repo.validate_repositories(
+                list(resolved_repo_branches.keys()),
+                self.backend_client,
+            )
+            allocations = await self.multi_repo.allocate_task_workspaces(
+                task_id,
+                resolved_repo_branches,
+                self.backend_client,
+                max_concurrent=self.settings.max_concurrent_executions,
+            )
+            nodes = self._bind_subtask_workspaces(nodes, allocations)
+            self.store.upsert_subtasks(task_id, nodes)
+            await self._emit_notification(
+                "environment_allocated",
+                task_id,
+                {
+                    "task_id": task_id,
+                    "repo_ids": list(allocations.keys()),
+                    "workspace_ids": {
+                        rid: str(
+                            alloc.get("workspace_id") or alloc.get("id") or ""
+                        )
+                        for rid, alloc in allocations.items()
+                    },
+                },
+            )
 
         await self._emit_notification(
             "task_started",
@@ -171,6 +212,7 @@ class ExecutionOrchestrator:
         )
         await self._safe_transition_task(task_id, "executing", "Execution started")
 
+        subtask_evidence: dict[str, dict[str, Any]] = {}
         final_status = "running"
         while True:
             run = self.store.get_run(task_id)
@@ -273,10 +315,39 @@ class ExecutionOrchestrator:
                         user_request=user_request,
                         accept_partial=accept_partial,
                         poll_interval_sec=poll_interval_sec,
+                        subtask_evidence=subtask_evidence,
                     )
                     for subtask, task_perms, approval_flags in to_run
                 ]
             )
+
+        multi_repo_qa_report: dict[str, Any] | None = None
+        repo_evidence_models: dict[str, RepoEvidence] = {}
+        if final_status == "completed" and allocations:
+            qa_report, repo_evidence_models = await self._verify_multi_repo_task(
+                task_id=task_id,
+                nodes=self.store.list_subtasks(task_id),
+                allocations=allocations,
+                expected_repo_branches=resolved_repo_branches,
+                subtask_evidence=subtask_evidence,
+            )
+            multi_repo_qa_report = qa_report.model_dump()
+            self.metrics_collector.record_verification(qa_report.verdict)
+            if qa_report.verdict != "VERIFIED_SUCCESS" and not (
+                qa_report.verdict == "VERIFIED_PARTIAL" and accept_partial
+            ):
+                final_status = "failed"
+                self.store.update_run_status(task_id, final_status)
+                await self._emit_notification(
+                    "verification_failed",
+                    task_id,
+                    {
+                        "task_id": task_id,
+                        "verdict": qa_report.verdict,
+                        "checks_failed": qa_report.checks_failed,
+                        "evidence_summary": qa_report.evidence_summary,
+                    },
+                )
 
         if final_status == "completed":
             await self._emit_notification(
@@ -292,13 +363,20 @@ class ExecutionOrchestrator:
         elif final_status == "failed":
             await self._safe_fail_task(task_id, "One or more subtasks failed")
 
-        return {
+        response: dict[str, Any] = {
             "task_id": task_id,
             "status": final_status,
             "subtasks": [s.model_dump() for s in self.store.list_subtasks(task_id)],
             "pending_approvals": self.store.list_pending_approvals(task_id),
             "metrics": self.metrics_collector.export_dict(),
         }
+        if repo_evidence_models:
+            response["repo_evidence"] = {
+                rid: ev.model_dump() for rid, ev in repo_evidence_models.items()
+            }
+        if multi_repo_qa_report is not None:
+            response["multi_repo_qa_report"] = multi_repo_qa_report
+        return response
 
     async def approve_gate(
         self,
@@ -615,6 +693,7 @@ class ExecutionOrchestrator:
         user_request: str,
         accept_partial: bool,
         poll_interval_sec: float,
+        subtask_evidence: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         worker_id: str | None = None
         session_id: str | None = None
@@ -650,6 +729,8 @@ class ExecutionOrchestrator:
                     or f"{task_id}:{subtask.subtask_id}:attempt:{attempt}"
                 ),
                 checkpoint_id=subtask.checkpoint_id,
+                workspace_id=subtask.workspace_id or None,
+                repo_id=subtask.repo_id or None,
             )
 
             session_data = await self.backend_client.create_execution(exec_task)
@@ -749,6 +830,16 @@ class ExecutionOrchestrator:
                 subtask, result, logs, artifacts
             )
             self.metrics_collector.record_verification(qa_report.verdict)
+
+            if subtask_evidence is not None:
+                subtask_evidence[subtask.subtask_id] = {
+                    "repo_id": subtask.repo_id,
+                    "workspace_id": subtask.workspace_id,
+                    "result": result,
+                    "logs": logs,
+                    "artifacts": artifacts,
+                    "acceptance_criteria": list(subtask.acceptance_criteria),
+                }
 
             if qa_report.verdict == "VERIFIED_SUCCESS" or (
                 qa_report.verdict == "VERIFIED_PARTIAL" and accept_partial
@@ -1074,3 +1165,219 @@ class ExecutionOrchestrator:
                 await self.backend_client.fail_task(task_id, error_message)
             except Exception as exc:
                 logger.debug("Backend fail_task skipped: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Multi-repository workspace & QA helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_repo_branches(
+        *,
+        task_id: str,
+        plan: ExecutionPlan,
+        nodes: list[SubtaskNode],
+        explicit_repo_branches: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Collect requested repository IDs and working branches from explicit args, plan, or nodes."""
+        repo_branches: dict[str, str] = {}
+        if explicit_repo_branches:
+            for repo_id, branch in explicit_repo_branches.items():
+                clean_id = str(repo_id or "").strip()
+                if clean_id:
+                    repo_branches[clean_id] = (
+                        str(branch or "").strip() or f"agent/{task_id}/{clean_id}"
+                    )
+
+        plan_branches = getattr(plan, "repo_branches", None)
+        if isinstance(plan_branches, dict):
+            for repo_id, branch in plan_branches.items():
+                clean_id = str(repo_id or "").strip()
+                if clean_id and clean_id not in repo_branches:
+                    repo_branches[clean_id] = (
+                        str(branch or "").strip() or f"agent/{task_id}/{clean_id}"
+                    )
+
+        for attr_name in ("repositories", "repo_ids"):
+            raw_repos = getattr(plan, attr_name, None)
+            if isinstance(raw_repos, list):
+                for item in raw_repos:
+                    if isinstance(item, str) and item.strip():
+                        clean_id = item.strip()
+                        repo_branches.setdefault(clean_id, f"agent/{task_id}/{clean_id}")
+                    elif isinstance(item, dict):
+                        clean_id = str(item.get("repo_id") or "").strip()
+                        if clean_id:
+                            branch = str(
+                                item.get("branch") or item.get("working_branch") or ""
+                            ).strip()
+                            repo_branches.setdefault(
+                                clean_id, branch or f"agent/{task_id}/{clean_id}"
+                            )
+
+        for node in nodes:
+            clean_id = str(node.repo_id or "").strip()
+            if clean_id and clean_id not in repo_branches:
+                repo_branches[clean_id] = f"agent/{task_id}/{clean_id}"
+
+        return repo_branches
+
+    @staticmethod
+    def _bind_subtask_workspaces(
+        nodes: list[SubtaskNode],
+        allocations: dict[str, dict[str, Any]],
+    ) -> list[SubtaskNode]:
+        """Bind each repo-specific subtask to its allocated workspace_id and repo_id."""
+        if not allocations:
+            return nodes
+
+        single_repo_id: str | None = None
+        single_workspace_id: str | None = None
+        if len(allocations) == 1:
+            single_repo_id, single_alloc = next(iter(allocations.items()))
+            single_workspace_id = str(
+                single_alloc.get("workspace_id") or single_alloc.get("id") or ""
+            ).strip()
+
+        bound: list[SubtaskNode] = []
+        for node in nodes:
+            repo_id = str(node.repo_id or "").strip()
+            if repo_id and repo_id in allocations:
+                ws_id = str(
+                    allocations[repo_id].get("workspace_id")
+                    or allocations[repo_id].get("id")
+                    or ""
+                ).strip()
+                bound.append(
+                    node.model_copy(update={"repo_id": repo_id, "workspace_id": ws_id})
+                )
+            elif not repo_id and single_repo_id and single_workspace_id:
+                bound.append(
+                    node.model_copy(
+                        update={
+                            "repo_id": single_repo_id,
+                            "workspace_id": single_workspace_id,
+                        }
+                    )
+                )
+            else:
+                bound.append(node)
+        return bound
+
+    @staticmethod
+    def _build_qa_repo_evidence_payload(repo_ev: RepoEvidence) -> dict[str, Any]:
+        """Convert RepoEvidence into the dict structure accepted by IndependentQAAgent."""
+        return {
+            "repo_id": repo_ev.repo_id,
+            "workspace_id": repo_ev.workspace_id,
+            "branch": repo_ev.branch,
+            "commit_sha": repo_ev.actual_commit_sha,
+            "base_commit_sha": repo_ev.base_commit_sha,
+            "changed_files": list(repo_ev.changed_files),
+            "diff": repo_ev.git_diff,
+            "test_commands": list(repo_ev.test_commands),
+            "exit_codes": list(repo_ev.command_exit_codes.values()),
+            "logs": repo_ev.test_logs,
+            "artifacts": list(repo_ev.artifacts),
+            "acceptance_criteria": list(repo_ev.acceptance_criteria),
+            "waived_tests": list(repo_ev.waived_tests),
+        }
+
+    async def _verify_multi_repo_task(
+        self,
+        *,
+        task_id: str,
+        nodes: list[SubtaskNode],
+        allocations: dict[str, dict[str, Any]],
+        expected_repo_branches: dict[str, str],
+        subtask_evidence: dict[str, dict[str, Any]],
+    ) -> tuple[Any, dict[str, RepoEvidence]]:
+        """Collect per-repo diffs and evidence, then run IndependentQAAgent.verify_multi_repo_delivery."""
+        workspace_diffs = await self.multi_repo.collect_workspace_diffs(
+            allocations,
+            self.backend_client,
+            max_concurrent=self.settings.max_concurrent_executions,
+        )
+
+        repo_evidence_models: dict[str, RepoEvidence] = {}
+        all_results: list[ExecutionResult] = []
+        all_commands: list[CommandResult] = []
+        all_artifacts: list[Artifact] = []
+
+        for repo_id, allocation in allocations.items():
+            ws_id = str(
+                allocation.get("workspace_id") or allocation.get("id") or ""
+            ).strip()
+            repo_results: list[ExecutionResult] = []
+            repo_logs: list[dict[str, Any]] = []
+            repo_artifacts: list[Artifact] = []
+            repo_criteria: list[str] = []
+
+            for ev_data in subtask_evidence.values():
+                if ev_data.get("repo_id") == repo_id or (
+                    ws_id and ev_data.get("workspace_id") == ws_id
+                ):
+                    res = ev_data.get("result")
+                    if isinstance(res, ExecutionResult):
+                        repo_results.append(res)
+                        all_results.append(res)
+                        all_commands.extend(res.command_results)
+                    log_entry = ev_data.get("logs")
+                    if isinstance(log_entry, dict):
+                        repo_logs.append(log_entry)
+                    arts = ev_data.get("artifacts") or []
+                    repo_artifacts.extend(arts)
+                    all_artifacts.extend(arts)
+                    repo_criteria.extend(ev_data.get("acceptance_criteria") or [])
+
+            repo_evidence_models[repo_id] = self.multi_repo.build_repo_evidence(
+                repo_id=repo_id,
+                allocation=allocation,
+                diff_data=workspace_diffs.get(repo_id, {}),
+                results=repo_results,
+                logs=repo_logs,
+                artifacts=repo_artifacts,
+                acceptance_criteria=repo_criteria,
+            )
+
+        all_succeeded = bool(all_results) and all(
+            r.status == "succeeded" and (r.exit_code is None or r.exit_code == 0)
+            for r in all_results
+        )
+        agg_result = ExecutionResult(
+            session_id=f"multi-repo-{task_id}",
+            task_id=task_id,
+            status="succeeded" if all_succeeded else "failed",
+            exit_code=0 if all_succeeded else 1,
+            command_results=all_commands,
+            artifacts=all_artifacts,
+        )
+        summary_subtask = (
+            nodes[0]
+            if nodes
+            else SubtaskNode(
+                subtask_id=f"{task_id}-multi-repo",
+                task_id=task_id,
+                title="Multi-repo delivery verification",
+            )
+        )
+        qa_payload = {
+            rid: self._build_qa_repo_evidence_payload(rev)
+            for rid, rev in repo_evidence_models.items()
+        }
+
+        verify_fn = self.qa_agent.verify_multi_repo_delivery
+        sig = inspect.signature(verify_fn)
+        kwargs: dict[str, Any] = {
+            "task_id": task_id,
+            "subtask": summary_subtask,
+            "result": agg_result,
+            "workspace_diffs": workspace_diffs,
+            "expected_repo_branches": expected_repo_branches,
+        }
+        if "required_repos" in sig.parameters:
+            kwargs["required_repos"] = list(allocations.keys())
+        if "repo_evidence" in sig.parameters:
+            kwargs["repo_evidence"] = qa_payload
+
+        qa_report = verify_fn(**kwargs)
+        return qa_report, repo_evidence_models

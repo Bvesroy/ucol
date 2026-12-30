@@ -150,6 +150,18 @@ class Artifact(BaseModel):
     content_type: str = "application/octet-stream"
     preview: str | None = None
     created_at: datetime | None = None
+    integrity_status: str = "unknown"
+    verified_sha256: str = ""
+    verified_size_bytes: int = Field(default=0, ge=0)
+    verified_at: datetime | None = None
+    verification_source: str = ""
+    content_bytes: bytes | None = Field(default=None, exclude=True)
+    integrity_status: str = "unknown"
+    verified_sha256: str = ""
+    verified_size_bytes: int = Field(default=0, ge=0)
+    verified_at: datetime | None = None
+    verification_source: str = ""
+    content_bytes: bytes | None = Field(default=None, exclude=True)
 
 
 class CommandResult(BaseModel):
@@ -210,7 +222,11 @@ class SubtaskNode(BaseModel):
     checkpoint_id: str | None = None
     attempt_count: int = Field(default=0, ge=0)
     idempotency_key: str | None = None
+    repo_id: str = ""
+    workspace_id: str = ""
     error: str | None = None
+    repo_id: str = ""
+    workspace_id: str = ""
 
 
 class QAReport(BaseModel):
@@ -293,6 +309,42 @@ class WorkspaceDiffStatus(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
     dirty: bool = False
     diff_summary: str = ""
+
+
+class RepoEvidence(BaseModel):
+    """Per-repository execution, diff, test, and artifact evidence for QA."""
+
+    repo_id: str
+    workspace_id: str = ""
+    branch: str = ""
+    actual_commit_sha: str = ""
+    base_commit_sha: str = ""
+    changed_files: list[str] = Field(default_factory=list)
+    git_diff: str = ""
+    test_commands: list[str] = Field(default_factory=list)
+    command_exit_codes: dict[str, int] = Field(default_factory=dict)
+    test_logs: str | dict[str, Any] = ""
+    artifacts: list[Artifact] = Field(default_factory=list)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    waived_tests: list[str] = Field(default_factory=list)
+
+
+class RepoEvidence(BaseModel):
+    """Per-repository execution and verification evidence for multi-repo QA."""
+
+    repo_id: str
+    workspace_id: str = ""
+    branch: str = ""
+    actual_commit_sha: str = ""
+    base_commit_sha: str = ""
+    changed_files: list[str] = Field(default_factory=list)
+    git_diff: str = ""
+    test_commands: list[str] = Field(default_factory=list)
+    command_exit_codes: list[int] | dict[str, int] = Field(default_factory=list)
+    test_logs: str | dict[str, Any] | list[str] = ""
+    artifacts: list[Artifact | dict[str, Any]] = Field(default_factory=list)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    waived_tests: list[str] = Field(default_factory=list)
 
 
 class GitHubPublishResult(BaseModel):

@@ -69,6 +69,11 @@ class N8nClient:
         if self._owns_client:
             await self._client.aclose()
 
+    @property
+    def is_configured(self) -> bool:
+        """Return True when the n8n webhook URL is configured."""
+        return bool(self.webhook_url)
+
     def _redact(self, text: str) -> str:
         """Ensure n8n API key and runtime secrets never appear in logs or errors."""
         redacted = redact_secrets(text, self._settings)

@@ -15,6 +15,8 @@ from agent_runtime.execution.schemas import (
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_DIFF_FILE_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.MULTILINE)
 _FAILED_COUNT_RE = re.compile(r"\b([1-9]\d*)\s+(?:tests?\s+)?failed\b", re.IGNORECASE)
 _PASSED_COUNT_RE = re.compile(r"\b([1-9]\d*)\s+(?:tests?\s+)?passed\b", re.IGNORECASE)
 
@@ -315,3 +317,268 @@ class IndependentQAAgent:
             return "VERIFIED_SUCCESS"
 
         return "VERIFICATION_FAILED"
+
+    def verify_multi_repo_delivery(
+        self,
+        *,
+        task_id: str,
+        subtask: SubtaskNode,
+        result: ExecutionResult,
+        workspace_diffs: dict[str, dict[str, Any]],
+        expected_repo_branches: dict[str, str],
+        expected_changed_files: dict[str, list[str]] | None = None,
+        logs: dict[str, Any] | None = None,
+        artifacts: list[Artifact] | None = None,
+    ) -> QAReport:
+        """Independently verify a multi-repo delivery using diffs, branches, commits, and test/exit evidence."""
+        checks_passed: list[str] = []
+        checks_failed: list[str] = []
+        missing_requirements: list[str] = []
+        recommendations: list[str] = []
+        checked_artifacts: list[str] = []
+        hard_failure = False
+
+        resolved_logs = logs or {}
+        resolved_artifacts = artifacts or []
+
+        # 1. Execution status & exit/command evidence.
+        has_test_or_exit_evidence = False
+        if result.status != "succeeded":
+            hard_failure = True
+            checks_failed.append(f"execution_status:{result.status}")
+            recommendations.append(
+                f"Subtask execution ended with status '{result.status}'; inspect error and retry."
+            )
+
+        if result.exit_code is not None:
+            if result.exit_code == 0:
+                checks_passed.append("exit_code:0")
+                has_test_or_exit_evidence = True
+            else:
+                hard_failure = True
+                checks_failed.append(f"exit_code:{result.exit_code}")
+                recommendations.append(
+                    f"Process exited with non-zero code {result.exit_code}."
+                )
+
+        for cmd_res in result.command_results:
+            if cmd_res.exit_code == 0:
+                checks_passed.append(f"command_passed:{cmd_res.command}")
+                has_test_or_exit_evidence = True
+            else:
+                hard_failure = True
+                checks_failed.append(
+                    f"command_failed:{cmd_res.command}:exit={cmd_res.exit_code}"
+                )
+                recommendations.append(
+                    f"Command '{cmd_res.command}' failed with exit code {cmd_res.exit_code}."
+                )
+
+        # 2. Artifacts verification (when provided).
+        all_artifacts = self._merge_artifacts(resolved_artifacts, result.artifacts)
+        for artifact in all_artifacts:
+            checked_artifacts.append(artifact.path)
+            if artifact.size_bytes <= 0:
+                hard_failure = True
+                checks_failed.append(f"empty_artifact:{artifact.path}")
+                recommendations.append(
+                    f"Artifact '{artifact.path}' is empty (size_bytes=0)."
+                )
+            else:
+                checks_passed.append(f"artifact_non_empty:{artifact.path}")
+
+            if artifact.sha256:
+                if _SHA256_RE.match(artifact.sha256):
+                    checks_passed.append(f"artifact_sha256_valid:{artifact.path}")
+                else:
+                    hard_failure = True
+                    checks_failed.append(f"invalid_sha256:{artifact.path}")
+                    recommendations.append(
+                        f"Artifact '{artifact.path}' has malformed sha256 checksum."
+                    )
+            else:
+                missing_requirements.append(
+                    f"Missing sha256 checksum for artifact: {artifact.path}"
+                )
+
+        # 3. Logs & test output verification.
+        combined_logs = self._collect_log_text(resolved_logs, result)
+        if combined_logs:
+            lowered_logs = combined_logs.lower()
+            failed_match = _FAILED_COUNT_RE.search(combined_logs)
+            if failed_match:
+                hard_failure = True
+                checks_failed.append(f"tests_failed:{failed_match.group(1)}")
+                recommendations.append("Fix failing tests reported in execution logs.")
+            elif any(marker in lowered_logs for marker in _LOG_FAILURE_MARKERS):
+                hard_failure = True
+                checks_failed.append("log_error_detected")
+                recommendations.append("Resolve build/runtime errors detected in logs.")
+
+            passed_match = _PASSED_COUNT_RE.search(combined_logs)
+            if passed_match:
+                checks_passed.append(f"tests_passed:{passed_match.group(1)}")
+                has_test_or_exit_evidence = True
+            if any(marker in lowered_logs for marker in _LOG_SUCCESS_MARKERS):
+                checks_passed.append("log_success_marker")
+                has_test_or_exit_evidence = True
+
+        # 4. Multi-repo workspace diff verification.
+        if not expected_repo_branches:
+            missing_requirements.append("No expected repository branches specified.")
+
+        for repo_id, expected_branch in expected_repo_branches.items():
+            diff_data = workspace_diffs.get(repo_id)
+            if not isinstance(diff_data, dict):
+                hard_failure = True
+                checks_failed.append(f"missing_repo_diff:{repo_id}")
+                missing_requirements.append(
+                    f"Missing workspace diff for repository '{repo_id}'."
+                )
+                recommendations.append(
+                    f"Collect workspace diff for '{repo_id}' before QA verification."
+                )
+                continue
+
+            # 4a. Branch check.
+            actual_branch = str(
+                diff_data.get("branch") or diff_data.get("working_branch") or ""
+            ).strip()
+            if not actual_branch:
+                hard_failure = True
+                checks_failed.append(f"missing_branch:{repo_id}")
+                missing_requirements.append(
+                    f"Workspace diff for '{repo_id}' is missing branch metadata."
+                )
+            elif actual_branch != expected_branch:
+                hard_failure = True
+                checks_failed.append(
+                    f"branch_mismatch:{repo_id}:expected={expected_branch}:actual={actual_branch}"
+                )
+                recommendations.append(
+                    f"Ensure '{repo_id}' is on branch '{expected_branch}' (found '{actual_branch}')."
+                )
+            else:
+                checks_passed.append(f"repo_branch_matched:{repo_id}:{actual_branch}")
+
+            # 4b. Head commit check.
+            head_commit = str(diff_data.get("head_commit") or "").strip()
+            if self._is_valid_commit_sha(head_commit):
+                checks_passed.append(f"repo_head_commit_valid:{repo_id}")
+            else:
+                hard_failure = True
+                checks_failed.append(f"invalid_head_commit:{repo_id}")
+                recommendations.append(
+                    f"Ensure '{repo_id}' has a valid non-zero head_commit SHA."
+                )
+
+            # 4c. Non-empty changed_files / diff check.
+            changed_files = self._extract_changed_files(diff_data)
+            diff_text = str(diff_data.get("diff") or "").strip()
+            if not changed_files and not diff_text:
+                hard_failure = True
+                checks_failed.append(f"empty_diff:{repo_id}")
+                recommendations.append(
+                    f"Workspace diff for '{repo_id}' is empty; verify changes were produced."
+                )
+            elif not changed_files:
+                hard_failure = True
+                checks_failed.append(f"empty_changed_files:{repo_id}")
+                recommendations.append(
+                    f"Workspace diff for '{repo_id}' has no changed_files entries."
+                )
+            else:
+                checks_passed.append(
+                    f"repo_changed_files_non_empty:{repo_id}:{len(changed_files)}"
+                )
+
+                # 4d. Expected changed files check (if specified for this repo).
+                if expected_changed_files and repo_id in expected_changed_files:
+                    for exp_file in expected_changed_files[repo_id]:
+                        if any(
+                            self._matches_expected_path(actual, exp_file)
+                            for actual in changed_files
+                        ):
+                            checks_passed.append(
+                                f"expected_changed_file:{repo_id}:{exp_file}"
+                            )
+                        else:
+                            hard_failure = True
+                            checks_failed.append(
+                                f"missing_expected_changed_file:{repo_id}:{exp_file}"
+                            )
+                            missing_requirements.append(
+                                f"Expected changed file '{exp_file}' missing in '{repo_id}'."
+                            )
+
+        # 5. Require test or exit evidence (cannot pass on diff alone).
+        if not has_test_or_exit_evidence:
+            missing_requirements.append(
+                "Missing test output or exit code evidence for multi-repo delivery."
+            )
+            recommendations.append(
+                "Capture exit_code=0, command_results, or test pass logs for multi-repo verification."
+            )
+
+        # 6. Determine verdict.
+        if hard_failure or checks_failed:
+            verdict: QAVerdict = "VERIFICATION_FAILED"
+        elif not checks_passed or not has_test_or_exit_evidence:
+            verdict = "INSUFFICIENT_EVIDENCE"
+        elif missing_requirements:
+            verdict = "VERIFIED_PARTIAL"
+        elif result.status == "succeeded":
+            verdict = "VERIFIED_SUCCESS"
+        else:
+            verdict = "VERIFICATION_FAILED"
+
+        evidence_summary = (
+            f"verdict={verdict}; repos={len(expected_repo_branches)}; "
+            f"diffs={len(workspace_diffs)}; status={result.status}; "
+            f"exit_code={result.exit_code}; passed={len(checks_passed)}; "
+            f"failed={len(checks_failed)}; missing={len(missing_requirements)}"
+        )
+
+        return QAReport(
+            task_id=task_id or subtask.task_id or result.task_id,
+            subtask_id=subtask.subtask_id,
+            verdict=verdict,
+            checked_artifacts=checked_artifacts,
+            checks_passed=checks_passed,
+            checks_failed=checks_failed,
+            missing_requirements=missing_requirements,
+            evidence_summary=evidence_summary,
+            recommendations=recommendations,
+            created_at=datetime.now(timezone.utc),
+        )
+
+    @staticmethod
+    def _is_valid_commit_sha(commit_sha: str) -> bool:
+        if not commit_sha or not _COMMIT_SHA_RE.match(commit_sha):
+            return False
+        return set(commit_sha.lower()) != {"0"}
+
+    @staticmethod
+    def _extract_changed_files(diff_data: dict[str, Any]) -> list[str]:
+        raw_files = diff_data.get("changed_files")
+        files: list[str] = []
+        if isinstance(raw_files, list):
+            for entry in raw_files:
+                if isinstance(entry, str) and entry.strip():
+                    files.append(entry.strip())
+                elif isinstance(entry, dict):
+                    path = str(entry.get("path") or "").strip()
+                    if path:
+                        files.append(path)
+        if not files and isinstance(diff_data.get("diff"), str):
+            for match in _DIFF_FILE_RE.finditer(diff_data["diff"]):
+                b_path = match.group(2).strip()
+                if b_path and b_path != "/dev/null":
+                    files.append(b_path)
+        return files
+
+    @staticmethod
+    def _matches_expected_path(actual_path: str, expected_path: str) -> bool:
+        norm_actual = actual_path.strip().lstrip("./")
+        norm_expected = expected_path.strip().lstrip("./")
+        return norm_actual == norm_expected or norm_actual.endswith("/" + norm_expected)

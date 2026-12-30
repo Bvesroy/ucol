@@ -457,6 +457,8 @@ class BackendClient:
             "approval_flags": wire_flags,
             "checkpoint_id": raw.get("checkpoint_id"),
             "preferred_provider": raw.get("preferred_provider"),
+            "workspace_id": raw.get("workspace_id"),
+            "repo_id": raw.get("repo_id"),
             "metadata": metadata,
         }
 
@@ -496,4 +498,108 @@ class BackendClient:
         data = await self._request("GET", f"/api/v1/executions/{session_id}/artifacts")
         return self._extract_list(
             data, ("artifacts", "items"), "get_execution_artifacts"
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 3: Repository & Workspace Endpoints
+    # ------------------------------------------------------------------
+
+    async def list_repositories(self) -> list[dict[str, Any]]:
+        """List approved repositories via GET /api/v1/repositories."""
+        data = await self._request("GET", "/api/v1/repositories")
+        return self._extract_list(data, ("repositories", "items"), "list_repositories")
+
+    async def allocate_workspace(
+        self,
+        *,
+        task_id: str,
+        repo_id: str,
+        branch: str | None = None,
+        working_branch: str | None = None,
+        base_ref: str = "main",
+        idempotency_key: str | None = None,
+        sandbox_id: str | None = None,
+        actor: str = "agent-2",
+    ) -> dict[str, Any]:
+        """Allocate an isolated repository workspace via POST /api/v1/workspaces."""
+        resolved_branch = working_branch or branch
+        if not resolved_branch:
+            raise ValueError("branch or working_branch must be provided")
+        payload: dict[str, Any] = {
+            "schema_version": "3.0",
+            "task_id": task_id,
+            "repo_id": repo_id,
+            "base_ref": base_ref,
+            "working_branch": resolved_branch,
+            "actor": actor,
+        }
+        if sandbox_id is not None:
+            payload["sandbox_id"] = sandbox_id
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
+        resp = await self._request("POST", "/api/v1/workspaces", json=payload)
+        return self._ensure_dict(resp, "POST /api/v1/workspaces")
+
+    async def get_workspace(self, workspace_id: str) -> dict[str, Any]:
+        """Fetch workspace metadata via GET /api/v1/workspaces/{workspace_id}."""
+        resp = await self._request("GET", f"/api/v1/workspaces/{workspace_id}")
+        return self._ensure_dict(resp, f"GET /api/v1/workspaces/{workspace_id}")
+
+    async def list_workspaces(
+        self,
+        *,
+        task_id: str | None = None,
+        repo_id: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List workspaces via GET /api/v1/workspaces."""
+        params: dict[str, Any] = {"limit": limit}
+        if task_id is not None:
+            params["task_id"] = task_id
+        if repo_id is not None:
+            params["repo_id"] = repo_id
+        data = await self._request("GET", "/api/v1/workspaces", params=params)
+        return self._extract_list(data, ("workspaces", "items"), "list_workspaces")
+
+    async def get_workspace_diff(self, workspace_id: str) -> dict[str, Any]:
+        """Fetch secret-redacted git diff via GET /api/v1/workspaces/{workspace_id}/diff."""
+        resp = await self._request("GET", f"/api/v1/workspaces/{workspace_id}/diff")
+        return self._ensure_dict(resp, f"GET /api/v1/workspaces/{workspace_id}/diff")
+
+    async def cleanup_workspace(self, workspace_id: str) -> dict[str, Any]:
+        """Clean up an isolated workspace via POST /api/v1/workspaces/{workspace_id}/cleanup."""
+        resp = await self._request("POST", f"/api/v1/workspaces/{workspace_id}/cleanup")
+        return self._ensure_dict(resp, f"POST /api/v1/workspaces/{workspace_id}/cleanup")
+
+    async def publish_workspace(
+        self,
+        workspace_id: str,
+        *,
+        commit_message: str,
+        target_branch: str | None = None,
+        create_pr: bool = True,
+        approval_token: str | None = None,
+        idempotency_key: str | None = None,
+        actor: str = "agent-2",
+    ) -> dict[str, Any]:
+        """Publish a workspace branch via POST /api/v1/workspaces/{workspace_id}/publish."""
+        payload: dict[str, Any] = {
+            "actor": actor,
+            "commit_message": commit_message,
+            "create_pr": create_pr,
+            "approval_flags": {
+                "external_publish_approved": bool(approval_token),
+            },
+        }
+        if target_branch is not None:
+            payload["target_branch"] = target_branch
+        if approval_token is not None:
+            payload["approval_token"] = approval_token
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
+        resp = await self._request(
+            "POST", f"/api/v1/workspaces/{workspace_id}/publish", json=payload
+        )
+        return self._ensure_dict(
+            resp, f"POST /api/v1/workspaces/{workspace_id}/publish"
         )

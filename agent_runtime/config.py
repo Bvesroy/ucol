@@ -67,7 +67,20 @@ class AgentRuntimeSettings(BaseModel):
     plane_enabled: bool = False
     n8n_enabled: bool = False
 
-    @field_validator("backend_url", "ollama_base_url", mode="before")
+    # Phase 3 repository workspace, queue, outbox, Plane & n8n settings
+    plane_api_url: str = ""
+    plane_api_token: str = ""
+    plane_workspace_slug: str = ""
+    plane_project_id: str = ""
+    n8n_webhook_url: str = ""
+    n8n_api_key: str = ""
+    github_default_owner: str = ""
+    approval_ttl_seconds: int = Field(default=3600, gt=0)
+    queue_poll_interval_sec: float = Field(default=1.0, gt=0)
+    outbox_max_retries: int = Field(default=3, ge=0)
+    max_concurrent_runs: int = Field(default=3, ge=1)
+
+    @field_validator("backend_url", "ollama_base_url", "plane_api_url", "n8n_webhook_url", mode="before")
     @classmethod
     def _strip_trailing_slash(cls, value: Any) -> str:
         if value is None:
@@ -150,6 +163,17 @@ def load_settings(
         "RATE_LIMIT_PER_MINUTE": "rate_limit_per_minute",
         "PLANE_ENABLED": "plane_enabled",
         "N8N_ENABLED": "n8n_enabled",
+        "PLANE_API_URL": "plane_api_url",
+        "PLANE_API_TOKEN": "plane_api_token",
+        "PLANE_WORKSPACE_SLUG": "plane_workspace_slug",
+        "PLANE_PROJECT_ID": "plane_project_id",
+        "N8N_WEBHOOK_URL": "n8n_webhook_url",
+        "N8N_API_KEY": "n8n_api_key",
+        "GITHUB_DEFAULT_OWNER": "github_default_owner",
+        "APPROVAL_TTL_SECONDS": "approval_ttl_seconds",
+        "QUEUE_POLL_INTERVAL_SEC": "queue_poll_interval_sec",
+        "OUTBOX_MAX_RETRIES": "outbox_max_retries",
+        "MAX_CONCURRENT_RUNS": "max_concurrent_runs",
     }
 
     for env_key, field_name in env_mapping.items():
@@ -168,6 +192,8 @@ def redact_secrets(text: str, settings: AgentRuntimeSettings | None = None) -> s
         settings.internal_api_token,
         settings.telegram_bot_token,
         settings.openrouter_api_key,
+        settings.plane_api_token,
+        settings.n8n_api_key,
     ]
     # Replace longest secrets first to avoid partial-match artifacts.
     unique_secrets = sorted({s for s in secrets if s}, key=len, reverse=True)

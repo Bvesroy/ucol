@@ -98,6 +98,8 @@ class ExecutionTask(BaseModel):
     approval_flags: ApprovalFlags = Field(default_factory=ApprovalFlags)
     idempotency_key: str | None = None
     checkpoint_id: str | None = None
+    workspace_id: str | None = None
+    repo_id: str | None = None
 
 
 class SandboxProfile(BaseModel):
@@ -248,3 +250,86 @@ class ExecutionMetricsReport(BaseModel):
     worker_utilization: dict[str, Any] = Field(default_factory=dict)
     sandbox_utilization: dict[str, Any] = Field(default_factory=dict)
     tool_usage: dict[str, int] = Field(default_factory=dict)
+
+
+# ------------------------------------------------------------------
+# Phase 3: Multi-Repository Workspace, Git Delivery, Queue & Outbox
+# ------------------------------------------------------------------
+
+
+class RepositoryConfig(BaseModel):
+    """Configuration and governance policy for an approved repository."""
+
+    repo_id: str
+    name: str
+    remote_url: str
+    default_branch: str = "main"
+    allowed_branches: list[str] = Field(default_factory=list)
+    requires_publish_approval: bool = True
+    capabilities: list[str] | dict[str, str] = Field(default_factory=dict)
+
+
+class WorkspaceAllocation(BaseModel):
+    """Allocated isolated repository workspace for a task."""
+
+    workspace_id: str
+    task_id: str
+    repo_id: str
+    branch: str
+    base_ref: str = "main"
+    base_commit: str = ""
+    path: str = ""
+    status: str = "allocated"
+    created_at: datetime | None = None
+
+
+class WorkspaceDiffStatus(BaseModel):
+    """Git status and diff summary for an allocated workspace."""
+
+    workspace_id: str
+    repo_id: str
+    branch: str
+    head_commit: str = ""
+    changed_files: list[str] = Field(default_factory=list)
+    dirty: bool = False
+    diff_summary: str = ""
+
+
+class GitHubPublishResult(BaseModel):
+    """Outcome of publishing a workspace branch to a remote repository."""
+
+    repo_id: str
+    branch: str
+    commit_sha: str = ""
+    remote_ref: str = ""
+    pr_url: str | None = None
+    status: str = "published"
+    requires_merge_approval: bool = True
+
+
+class QueueItem(BaseModel):
+    """Persistent execution queue item for scheduled or prioritized work."""
+
+    queue_id: str
+    task_id: str
+    subtask_id: str = ""
+    priority: int = 100
+    status: str = "queued"
+    attempt_count: int = Field(default=0, ge=0)
+    available_at: datetime | None = None
+    idempotency_key: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class OutboxEvent(BaseModel):
+    """Transactional outbox event for reliable external webhook/API delivery."""
+
+    outbox_id: str
+    destination: str
+    event_type: str
+    task_id: str
+    idempotency_key: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    status: str = "pending"
+    attempt_count: int = Field(default=0, ge=0)
+    last_error: str | None = None

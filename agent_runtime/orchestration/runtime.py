@@ -181,15 +181,25 @@ class ApplicationRuntime:
             except Exception:
                 plan = None
 
+        heartbeat_task: asyncio.Task[None] | None = None
         try:
             if claim_token:
                 self.task_queue.mark_task_running(task_id, claim_token)
+                heartbeat_task = asyncio.create_task(
+                    self._lease_heartbeat_loop(task_id, claim_token),
+                    name=f"{self.worker_id}-lease-{task_id}",
+                )
 
-            result = await self.orchestrator.start_execution(
-                task_id=task_id,
-                owner_user_id=owner_user_id,
-                plan=plan,
-            )
+            try:
+                result = await self.orchestrator.start_execution(
+                    task_id=task_id,
+                    owner_user_id=owner_user_id,
+                    plan=plan,
+                )
+            finally:
+                if heartbeat_task is not None:
+                    heartbeat_task.cancel()
+                    await asyncio.gather(heartbeat_task, return_exceptions=True)
             status = str(
                 result.get("status", "") if isinstance(result, dict) else ""
             ).strip().lower()
@@ -220,6 +230,28 @@ class ApplicationRuntime:
                         task_id,
                         redact_secrets(str(nack_exc), self.settings),
                     )
+
+    async def _lease_heartbeat_loop(
+        self,
+        task_id: str,
+        claim_token: str,
+    ) -> None:
+        """Periodically renew the queue lease while a claimed task is executing."""
+        lease_sec = max(0.1, float(self.settings.queue_lease_seconds))
+        interval = max(0.05, min(lease_sec / 3.0, 10.0))
+        while True:
+            await asyncio.sleep(interval)
+            renewed = self.task_queue.renew_lease(
+                task_id,
+                claim_token,
+                lease_sec=lease_sec,
+            )
+            if not renewed:
+                logger.warning(
+                    "Lost lease ownership during heartbeat for task_id=%s",
+                    task_id,
+                )
+                return
 
     def _enqueue_terminal_outbox(
         self,

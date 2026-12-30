@@ -772,3 +772,48 @@ async def test_outbox_dispatcher_nacks_on_500_and_timeout_without_corrupting_tas
         await n8n_500.aclose()
         await plane_timeout.aclose()
         q.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_worker_lease_heartbeat_prevents_premature_stale_recovery(
+    tmp_path: Path,
+    make_settings: Any,
+) -> None:
+    """Periodic lease renewal keeps a long-running task alive past the initial lease window."""
+    import asyncio
+
+    settings = make_settings(
+        orchestrator_db_path=str(tmp_path / "orch_hb.db"),
+        queue_db_path=str(tmp_path / "queue_hb.db"),
+        queue_lease_seconds=0.2,
+    )
+    runtime = build_application_runtime(settings)
+    recovered_during_run: list[int] = []
+
+    async def slow_execution(**kwargs: Any) -> dict[str, Any]:
+        # Sleep longer than the initial 0.2s lease; heartbeat renews every ~0.067s
+        await asyncio.sleep(0.35)
+        recovered_during_run.append(runtime.task_queue.recover_expired_leases())
+        await asyncio.sleep(0.1)
+        return {"task_id": kwargs["task_id"], "status": "completed", "summary": "slow done"}
+
+    runtime.orchestrator.start_execution = AsyncMock(side_effect=slow_execution)
+
+    try:
+        runtime.task_queue.enqueue(
+            task_id="task-long-hb",
+            idempotency_key="idem-long-hb",
+            payload={"owner_user_id": "1001"},
+        )
+        processed = await runtime.process_next_task()
+        assert processed is True
+        assert recovered_during_run == [0]
+
+        row = runtime.task_queue._conn.execute(
+            "SELECT status FROM task_queue WHERE task_id = ?",
+            ("task-long-hb",),
+        ).fetchone()
+        assert row is not None
+        assert row["status"] == "completed"
+    finally:
+        await runtime.stop()

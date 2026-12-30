@@ -2,7 +2,7 @@
 
 Phase 2 extends the **Agent 2** planning runtime (`agent_runtime/` + `telegram/`) from plan-only generation into governed, observable, fault-tolerant **multi-step execution** backed by **Agent 1**'s sandbox and execution HTTP API (`/api/v1/sandboxes`, `/api/v1/executions*`).
 
-> **Phase 1 Preservation:** All Phase 1 `/api/v1/tasks*` endpoints and the `received -> planning -> reviewing -> planned | failed` state machine remain intact and unchanged. See [AGENT_RUNTIME.md](file:///Users/bves/Developer/Projects/projects/ucol/docs/AGENT_RUNTIME.md) and [API_CONTRACT.md](file:///Users/bves/Developer/Projects/projects/ucol/docs/API_CONTRACT.md) for Phase 1 details.
+> **Phase 1 Preservation:** All Phase 1 `/api/v1/tasks*` endpoints and the `received -> planning -> reviewing -> planned | failed` state machine remain intact and unchanged. See [AGENT_RUNTIME.md](AGENT_RUNTIME.md) and [API_CONTRACT.md](API_CONTRACT.md) for Phase 1 details.
 
 ---
 
@@ -228,7 +228,7 @@ Phase 2 extends the Telegram gateway (`telegram/`) with execution control, obser
 - `GET /api/v1/executions/{session_id}/artifacts` — Return `Artifact[]`. Mapped to `BackendClient.get_execution_artifacts(session_id)`.
 - `GET /api/v1/executions/{session_id}/artifacts/{artifact_id}` — Return artifact metadata and content/preview.
 
-See [PHASE2_CONTRACT.md](file:///Users/bves/Developer/Projects/projects/ucol/docs/PHASE2_CONTRACT.md) for full JSON payload examples.
+See [PHASE2_CONTRACT.md](PHASE2_CONTRACT.md) for full JSON payload examples.
 
 ---
 
@@ -267,7 +267,7 @@ In addition to Phase 1 variables (`BACKEND_URL`, `INTERNAL_API_TOKEN`, `TELEGRAM
 
 ### 5.3 Running Services
 
-**1. Agent 1 Backend (local or Docker via [Dockerfile](file:///Users/bves/Developer/Projects/projects/ucol/infra/backend/Dockerfile)):**
+**1. Agent 1 Backend (local or Docker via [Dockerfile](../infra/backend/Dockerfile)):**
 ```bash
 cd backend
 alembic upgrade head

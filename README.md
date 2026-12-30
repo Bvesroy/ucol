@@ -14,7 +14,7 @@ UCOL is a two-service Python system for turning user requests into reviewed exec
   - **Altare**: Remote Linux machine CLI integration (`altr`).
   - **Docker**: Local container fallback when the Docker daemon is running.
 
-## Quick Start
+## Installation & Quick Start
 
 ### 1. Backend Control Plane
 

@@ -14,7 +14,7 @@ UCOL is a two-service Python system for turning user requests into reviewed exec
   - **Altare**: Remote Linux machine CLI integration (`altr`).
   - **Docker**: Local container fallback when the Docker daemon is running.
 
-## Installation & Quick Start
+## Installation
 
 ### 1. Backend Control Plane
 
@@ -26,7 +26,22 @@ pip install -r requirements.txt
 
 cp .env.example .env
 # Edit .env and set INTERNAL_API_TOKEN
+```
 
+### 2. Orchestrator & Telegram Gateway
+
+```bash
+# From the repository root
+cp agent.env.example .env
+# Set INTERNAL_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_IDS, and model keys
+```
+
+## Usage
+
+Start the backend control plane:
+
+```bash
+cd backend
 alembic upgrade head
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
@@ -37,13 +52,9 @@ Verify health:
 curl -s http://127.0.0.1:8000/health
 ```
 
-### 2. Orchestrator & Telegram Gateway
+Start the Telegram gateway and orchestrator:
 
 ```bash
-# From the repository root
-cp agent.env.example .env
-# Set INTERNAL_API_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_IDS, and model keys
-
 uv run --with-requirements requirements-agent.txt python -m telegram.bot
 ```
 

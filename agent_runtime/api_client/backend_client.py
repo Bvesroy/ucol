@@ -575,28 +575,25 @@ class BackendClient:
         self,
         workspace_id: str,
         *,
-        commit_message: str,
-        target_branch: str | None = None,
-        create_pr: bool = True,
+        actor: str = "agent-2",
+        approval_flags: dict[str, Any] | None = None,
         approval_token: str | None = None,
         idempotency_key: str | None = None,
-        actor: str = "agent-2",
     ) -> dict[str, Any]:
         """Publish a workspace branch via POST /api/v1/workspaces/{workspace_id}/publish."""
+        resolved_flags = (
+            dict(approval_flags)
+            if approval_flags is not None
+            else {"external_publish_approved": False}
+        )
+        resolved_key = idempotency_key or f"pub-{workspace_id}-{actor}"
         payload: dict[str, Any] = {
             "actor": actor,
-            "commit_message": commit_message,
-            "create_pr": create_pr,
-            "approval_flags": {
-                "external_publish_approved": bool(approval_token),
-            },
+            "approval_flags": resolved_flags,
+            "idempotency_key": resolved_key,
         }
-        if target_branch is not None:
-            payload["target_branch"] = target_branch
         if approval_token is not None:
             payload["approval_token"] = approval_token
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
         resp = await self._request(
             "POST", f"/api/v1/workspaces/{workspace_id}/publish", json=payload
         )

@@ -16,6 +16,7 @@ from app.config import get_settings
 from app.database import init_db
 from app.security.redaction import PermissionDeniedError
 from app.security.repo_policy import (
+    ArtifactIntegrityError,
     RepositoryPolicyError,
     WorkspaceConflictError,
     WorkspaceNotFoundError,
@@ -184,6 +185,18 @@ async def workspace_conflict_handler(
     )
 
 
+@app.exception_handler(ArtifactIntegrityError)
+async def artifact_integrity_handler(
+    _request: Request, exc: ArtifactIntegrityError
+) -> JSONResponse:
+    return _error_response(
+        status_code=status.HTTP_409_CONFLICT,
+        code=exc.code,
+        message=exc.message,
+        details=exc.details,
+    )
+
+
 @app.exception_handler(HTTPException)
 async def http_exception_handler(
     _request: Request, exc: HTTPException
@@ -215,3 +228,4 @@ app.include_router(sandboxes.router)
 app.include_router(executions.router)
 app.include_router(repositories.router)
 app.include_router(workspaces.router)
+app.include_router(workspaces.approvals_router)

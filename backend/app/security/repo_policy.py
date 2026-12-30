@@ -81,6 +81,21 @@ class WorkspaceConflictError(Exception):
         super().__init__(self.message)
 
 
+class ArtifactIntegrityError(ValueError):
+    """Raised when an artifact's on-disk bytes are missing or fail integrity verification (HTTP 409)."""
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "artifact_integrity_error",
+        details: Any = None,
+    ) -> None:
+        self.message = message
+        self.code = code
+        self.details = details
+        super().__init__(self.message)
+
+
 def _has_path_traversal(path: str) -> bool:
     parts = [part for part in path.replace("\\", "/").split("/") if part]
     return ".." in parts
@@ -238,6 +253,18 @@ def matches_allowed_branches(branch: str, patterns: list[str] | None) -> bool:
     return any(fnmatch.fnmatchcase(branch, pattern) for pattern in patterns)
 
 
+def validate_working_branch_policy(branch: str, allowed_branches: list[str] | None) -> str:
+    """Validate branch name safety, protected-branch exclusion, and allowed_branches policy."""
+    cleaned = validate_branch_name(branch)
+    if not matches_allowed_branches(cleaned, allowed_branches):
+        raise RepositoryPolicyError(
+            f"Branch '{cleaned}' is not permitted by repository allowed_branches policy",
+            code="branch_not_allowed",
+            details={"branch": cleaned, "allowed_branches": list(allowed_branches or [])},
+        )
+    return cleaned
+
+
 def enforce_publish_approval(approval_flags: Any) -> None:
     """Raise RepositoryPolicyError unless external_publish_approved is explicitly True."""
     approved = False
@@ -253,19 +280,33 @@ def enforce_publish_approval(approval_flags: Any) -> None:
         )
 
 
-def build_scoped_git_env(token: str | None = None) -> dict[str, str]:
+def build_scoped_git_env(token: str | None = None, host: str = "github.com") -> dict[str, str]:
     """Build a transient environment dict for Git subprocesses inside a sandbox.
 
-    Always disables interactive prompts (GIT_TERMINAL_PROMPT=0). When a token is
-    provided, injects a scoped HTTPS Authorization header via GIT_CONFIG_* without
-    persisting or logging the secret.
+    Always disables interactive prompts (GIT_TERMINAL_PROMPT=0) and isolates
+    system/global git configuration (GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null).
+    When a token is provided, injects a host-scoped HTTPS Authorization header via
+    GIT_CONFIG_* without persisting or logging the secret.
     """
     env: dict[str, str] = {
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
     }
     if token:
+        normalized_host = (host or "").strip().lower()
+        if (
+            not normalized_host
+            or normalized_host == "local"
+            or any(ch.isspace() for ch in normalized_host)
+            or any(ch in normalized_host for ch in ("/", "\\", "@", ":"))
+        ):
+            raise RepositoryPolicyError(
+                f"Invalid host '{host}' for scoped Git credentials",
+                code="invalid_repository_url",
+            )
         env["GIT_CONFIG_COUNT"] = "1"
-        env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_KEY_0"] = f"http.https://{normalized_host}/.extraheader"
         env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: bearer {token}"
     return env
 

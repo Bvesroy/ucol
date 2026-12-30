@@ -15,10 +15,12 @@ from app.models.workspace import WorkspaceModel
 from app.providers.base import CollectedArtifact, ExecutionOutput, SandboxProviderAdapter, ProvisionSpec
 from app.schemas.execution import CapabilityStatus, SandboxProfile
 from app.schemas.workspace import (
+    ApprovalStatus,
+    PublishApprovalConfirmRequest,
+    PublishApprovalCreateRequest,
     RepositoryRegisterRequest,
     WorkspaceCommitRequest,
     WorkspaceCreateRequest,
-    WorkspacePublishApprovalFlags,
     WorkspacePublishRequest,
     WorkspaceStatus,
 )
@@ -255,11 +257,37 @@ def test_phase3_local_git_full_lifecycle(db_session: Session, tmp_path: Path) ->
     commit_replay = service.commit_changes(db_session, ws.workspace_id, commit_req, manager=manager)
     assert commit_replay.commit_sha == commit_resp.commit_sha
 
-    # 5. Publish with external_publish_approved=True and verify bare remote received ref
+    # 5. Request & confirm server-side publish approval, then publish and verify bare remote received ref
+    approval, apr_created = service.request_publish_approval(
+        db_session,
+        ws.workspace_id,
+        PublishApprovalCreateRequest(
+            actor="agent-2",
+            commit_sha=commit_resp.commit_sha,
+            idempotency_key="apr-local-1",
+        ),
+    )
+    assert apr_created is True
+    assert approval.status == ApprovalStatus.REQUESTED
+
+    confirmed = service.confirm_publish_approval(
+        db_session,
+        approval.approval_id,
+        PublishApprovalConfirmRequest(
+            approver_id="12345",
+            approver_role="admin",
+            approval_source="telegram",
+            confirmation_ref="tg-approve-local-1",
+            decision="approved",
+            commit_sha=commit_resp.commit_sha,
+        ),
+    )
+    assert confirmed.status == ApprovalStatus.APPROVED
+
     pub_req = WorkspacePublishRequest(
         actor="agent-2",
-        approval_flags=WorkspacePublishApprovalFlags(external_publish_approved=True),
-        approval_token="tg-approve-local-1",
+        approval_id=confirmed.approval_id,
+        expected_commit_sha=commit_resp.commit_sha,
         idempotency_key="pub-local-1",
     )
     pub_resp = service.publish_changes(db_session, ws.workspace_id, pub_req, manager=manager)
@@ -287,9 +315,16 @@ def test_phase3_local_git_full_lifecycle(db_session: Session, tmp_path: Path) ->
     # 7. Audit events contain repo, branch, commit, actor, approval, operation
     events = service.list_audit_events(db_session, ws.workspace_id)
     ops = [ev.operation for ev in events]
-    assert ops == ["create", "commit", "publish", "cleanup"]
+    assert ops == [
+        "create",
+        "commit",
+        "approval_requested",
+        "approval_approved",
+        "publish",
+        "cleanup",
+    ]
 
-    publish_ev = events[2]
+    publish_ev = next(ev for ev in events if ev.operation == "publish")
     assert publish_ev.repo_id == "local-ucol"
     assert publish_ev.branch == "feat/local-git-e2e"
     assert publish_ev.commit_sha == commit_resp.commit_sha

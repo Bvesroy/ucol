@@ -22,6 +22,19 @@ class WorkspaceStatus(str, Enum):
     FAILED = "failed"
 
 
+class ApprovalStatus(str, Enum):
+    """Lifecycle states for a server-side publish approval."""
+
+    REQUESTED = "requested"
+    APPROVED = "approved"
+    CONSUMING = "consuming"
+    CONSUMED = "consumed"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    REVOKED = "revoked"
+    FAILED = "failed"
+
+
 class RepositoryRegisterRequest(BaseModel):
     """Request payload to register or update an approved repository."""
 
@@ -151,6 +164,58 @@ class WorkspaceCommitResponse(BaseModel):
     status: WorkspaceStatus = WorkspaceStatus.COMMITTED
 
 
+class PublishApprovalCreateRequest(BaseModel):
+    """Request payload to create a server-side publish approval."""
+
+    actor: str = Field(default="system", min_length=1, max_length=128)
+    commit_sha: str | None = Field(default=None, min_length=1, max_length=64)
+    ttl_sec: int = Field(default=900, ge=1, le=3600)
+    idempotency_key: str = Field(min_length=1, max_length=255)
+
+
+class PublishApprovalConfirmRequest(BaseModel):
+    """Request payload to confirm or reject a pending publish approval."""
+
+    approver_id: str = Field(min_length=1, max_length=128)
+    approver_role: str = Field(min_length=1, max_length=32)
+    approval_source: str = Field(min_length=1, max_length=64)
+    confirmation_ref: str | None = Field(default=None, max_length=255)
+    decision: Literal["approved", "rejected"] = "approved"
+    commit_sha: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class PublishApprovalRevokeRequest(BaseModel):
+    """Request payload to revoke a requested or approved publish approval."""
+
+    actor: str = Field(default="system", min_length=1, max_length=128)
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class PublishApprovalResponse(BaseModel):
+    """Serialized server-side publish approval record."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    schema_version: Literal["3.2"] = "3.2"
+    approval_id: str
+    task_id: str
+    workspace_id: str
+    repo_id: str
+    branch: str
+    commit_sha: str
+    requested_by: str
+    approver_id: str | None = None
+    approver_role: str | None = None
+    approval_source: str | None = None
+    confirmation_ref: str | None = None
+    status: ApprovalStatus
+    expires_at: datetime
+    consumed_at: datetime | None = None
+    idempotency_key: str
+    created_at: datetime
+    updated_at: datetime
+
+
 class WorkspacePublishApprovalFlags(BaseModel):
     """Explicit approval flags required before publishing a workspace branch."""
 
@@ -161,10 +226,8 @@ class WorkspacePublishRequest(BaseModel):
     """Request payload to push a committed working branch to origin."""
 
     actor: str = Field(default="system", min_length=1, max_length=128)
-    approval_flags: WorkspacePublishApprovalFlags = Field(
-        default_factory=WorkspacePublishApprovalFlags
-    )
-    approval_token: str | None = Field(default=None, max_length=255)
+    approval_id: str = Field(min_length=1, max_length=64)
+    expected_commit_sha: str | None = Field(default=None, min_length=1, max_length=64)
     idempotency_key: str = Field(min_length=1, max_length=255)
 
 
@@ -177,6 +240,10 @@ class WorkspacePublishResponse(BaseModel):
     commit_sha: str
     remote_ref: str
     status: WorkspaceStatus = WorkspaceStatus.PUBLISHED
+    pr_supported: bool = False
+    pr_created: bool = False
+    pr_url: str | None = None
+    pr_number: int | None = None
 
 
 class WorkspaceCleanupResponse(BaseModel):

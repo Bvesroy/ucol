@@ -27,7 +27,7 @@ def phase3_contract_env(
     """Provide a deterministic SandboxManager and isolated WorkspaceService for HTTP contract tests."""
     monkeypatch.setattr(execution_service, "ARTIFACTS_BASE_DIR", tmp_path / "artifacts")
     ws_base = tmp_path / "workspaces"
-    state = {"dirty": False, "empty_commit": False}
+    state = {"dirty": False, "empty_commit": False, "pushed": False, "branch": "feat/contract-1"}
 
     profile = SandboxProfile(
         profile_id="smolvm:p3-contract",
@@ -60,8 +60,31 @@ def phase3_contract_env(
 
     def fake_execute(_rid: str, cmd: str | list[str], **_kwargs) -> ExecutionOutput:
         cmd_str = cmd if isinstance(cmd, str) else " ".join(cmd)
+        if "remote get-url origin" in cmd_str:
+            return ExecutionOutput(
+                exit_code=0,
+                stdout="https://github.com/Bvesroy/ucol.git\n",
+                stderr="",
+                duration_sec=0.01,
+            )
+        if "ls-remote" in cmd_str:
+            out = (
+                "deadbeef1234567890\trefs/heads/feat/contract-1\n"
+                if state["pushed"]
+                else ""
+            )
+            return ExecutionOutput(exit_code=0, stdout=out, stderr="", duration_sec=0.01)
+        if " push " in f" {cmd_str} ":
+            state["pushed"] = True
+            return ExecutionOutput(exit_code=0, stdout="ok\n", stderr="", duration_sec=0.01)
+        if "checkout -B " in cmd_str:
+            state["branch"] = cmd_str.split("checkout -B ", 1)[1].strip().strip("'\"")
+            return ExecutionOutput(exit_code=0, stdout="", stderr="", duration_sec=0.01)
+        if "checkout " in cmd_str and " -b " in cmd_str:
+            state["branch"] = cmd_str.split(" -b ", 1)[1].strip().strip("'\"")
+            return ExecutionOutput(exit_code=0, stdout="", stderr="", duration_sec=0.01)
         if "rev-parse --abbrev-ref HEAD" in cmd_str:
-            return ExecutionOutput(exit_code=0, stdout="feat/contract-1\n", stderr="", duration_sec=0.01)
+            return ExecutionOutput(exit_code=0, stdout=f"{state['branch']}\n", stderr="", duration_sec=0.01)
         if "rev-parse HEAD" in cmd_str:
             return ExecutionOutput(exit_code=0, stdout="deadbeef1234567890\n", stderr="", duration_sec=0.01)
         if "status --porcelain" in cmd_str:
@@ -70,6 +93,9 @@ def phase3_contract_env(
         if "diff --cached --name-only" in cmd_str:
             out = "" if state["empty_commit"] else "app.py\n"
             return ExecutionOutput(exit_code=0, stdout=out, stderr="", duration_sec=0.01)
+        if " commit " in f" {cmd_str} ":
+            state["dirty"] = False
+            return ExecutionOutput(exit_code=0, stdout="[feat/contract-1 deadbeef] commit\n", stderr="", duration_sec=0.01)
         if " diff " in cmd_str:
             return ExecutionOutput(
                 exit_code=0,
@@ -119,6 +145,11 @@ def test_phase3_endpoints_require_auth(client: TestClient) -> None:
     assert client.get("/api/v1/workspaces/ws-1/diff").status_code == 401
     assert client.post("/api/v1/workspaces/ws-1/commit", json={}).status_code == 401
     assert client.post("/api/v1/workspaces/ws-1/publish", json={}).status_code == 401
+    assert client.post("/api/v1/workspaces/ws-1/approvals", json={}).status_code == 401
+    assert client.get("/api/v1/workspaces/ws-1/approvals").status_code == 401
+    assert client.get("/api/v1/approvals/apr-1").status_code == 401
+    assert client.post("/api/v1/approvals/apr-1/confirm", json={}).status_code == 401
+    assert client.post("/api/v1/approvals/apr-1/revoke", json={}).status_code == 401
     assert client.post("/api/v1/workspaces/ws-1/cleanup").status_code == 401
     assert client.get("/api/v1/workspaces/ws-1/events").status_code == 401
 
@@ -213,24 +244,85 @@ def test_phase3_repository_and_workspace_idempotency_and_lifecycle(
     cm2 = client.post(f"/api/v1/workspaces/{ws_id}/commit", headers=auth_headers, json=cm_payload)
     assert cm2.status_code == 200
 
-    # Unapproved publish -> 403
+    # Missing approval_id -> 422; unknown approval_id -> 403
+    no_apr_id = client.post(
+        f"/api/v1/workspaces/{ws_id}/publish",
+        headers=auth_headers,
+        json={
+            "actor": "agent-2",
+            "approval_flags": {"external_publish_approved": True},
+            "approval_token": "tg-ok",
+            "idempotency_key": "pub-missing-id",
+        },
+    )
+    assert no_apr_id.status_code == 422
+
+    # Request approval (201 new, 200 idempotent replay) + list + get
+    apr_req_payload = {
+        "actor": "agent-2",
+        "commit_sha": cm1.json()["commit_sha"],
+        "ttl_sec": 900,
+        "idempotency_key": "apr-contract-1",
+    }
+    apr1 = client.post(
+        f"/api/v1/workspaces/{ws_id}/approvals",
+        headers=auth_headers,
+        json=apr_req_payload,
+    )
+    assert apr1.status_code == 201, apr1.text
+    approval_id = apr1.json()["approval_id"]
+    assert apr1.json()["status"] == "requested"
+
+    apr2 = client.post(
+        f"/api/v1/workspaces/{ws_id}/approvals",
+        headers=auth_headers,
+        json=apr_req_payload,
+    )
+    assert apr2.status_code == 200
+    assert apr2.json()["approval_id"] == approval_id
+
+    listed_aprs = client.get(f"/api/v1/workspaces/{ws_id}/approvals", headers=auth_headers)
+    assert listed_aprs.status_code == 200
+    assert len(listed_aprs.json()) == 1
+
+    # Unconfirmed approval -> 403
     unapproved_pub = client.post(
         f"/api/v1/workspaces/{ws_id}/publish",
         headers=auth_headers,
         json={
             "actor": "agent-2",
-            "approval_flags": {"external_publish_approved": False},
+            "approval_id": approval_id,
             "idempotency_key": "pub-denied",
         },
     )
     assert unapproved_pub.status_code == 403
-    assert unapproved_pub.json()["error"]["code"] == "publish_approval_required"
+    assert unapproved_pub.json()["error"]["code"] == "approval_requested"
+
+    # Confirm approval -> 200, then GET /approvals/{id} -> 200
+    conf = client.post(
+        f"/api/v1/approvals/{approval_id}/confirm",
+        headers=auth_headers,
+        json={
+            "approver_id": "admin-1",
+            "approver_role": "admin",
+            "approval_source": "telegram",
+            "confirmation_ref": "tg-ok",
+            "decision": "approved",
+            "commit_sha": cm1.json()["commit_sha"],
+        },
+    )
+    assert conf.status_code == 200, conf.text
+    assert conf.json()["status"] == "approved"
+
+    got_apr = client.get(f"/api/v1/approvals/{approval_id}", headers=auth_headers)
+    assert got_apr.status_code == 200
+    assert got_apr.json()["status"] == "approved"
 
     # Approved publish -> 200 + idempotent replay
     pub_payload = {
         "actor": "agent-2",
-        "approval_flags": {"external_publish_approved": True},
-        "approval_token": "tg-ok",
+        "approval_id": approval_id,
+        "expected_commit_sha": cm1.json()["commit_sha"],
         "idempotency_key": "pub-ok-1",
     }
     p1 = client.post(f"/api/v1/workspaces/{ws_id}/publish", headers=auth_headers, json=pub_payload)
@@ -264,7 +356,15 @@ def test_phase3_repository_and_workspace_idempotency_and_lifecycle(
     ev = client.get(f"/api/v1/workspaces/{ws_id}/events", headers=auth_headers)
     assert ev.status_code == 200
     ops = [item["operation"] for item in ev.json()]
-    assert ops == ["create", "checkout", "commit", "publish", "cleanup"]
+    assert ops == [
+        "create",
+        "checkout",
+        "commit",
+        "approval_requested",
+        "approval_approved",
+        "publish",
+        "cleanup",
+    ]
 
 
 def test_phase3_policy_403_not_found_404_and_conflict_409(

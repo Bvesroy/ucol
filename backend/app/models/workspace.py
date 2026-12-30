@@ -10,7 +10,7 @@ from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
-from app.schemas.workspace import WorkspaceStatus
+from app.schemas.workspace import ApprovalStatus, WorkspaceStatus
 
 
 def utcnow() -> datetime:
@@ -115,6 +115,12 @@ class WorkspaceModel(Base):
         order_by="WorkspaceAuditEventModel.created_at.asc()",
         cascade="all, delete-orphan",
     )
+    approvals: Mapped[list["PublishApprovalModel"]] = relationship(
+        "PublishApprovalModel",
+        back_populates="workspace",
+        order_by="PublishApprovalModel.created_at.desc()",
+        cascade="all, delete-orphan",
+    )
 
 
 class WorkspaceAuditEventModel(Base):
@@ -168,4 +174,75 @@ class WorkspaceAuditEventModel(Base):
 
     workspace: Mapped["WorkspaceModel"] = relationship(
         "WorkspaceModel", back_populates="events"
+    )
+
+
+class PublishApprovalModel(Base):
+    """Server-side publish approval bound to a workspace, branch, and commit SHA."""
+
+    __tablename__ = "publish_approvals"
+    __table_args__ = (
+        Index("ix_publish_approvals_ws_status", "workspace_id", "status"),
+        Index(
+            "ix_publish_approvals_ws_branch_commit",
+            "workspace_id",
+            "branch",
+            "commit_sha",
+        ),
+    )
+
+    approval_id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4()),
+    )
+    task_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("workspaces.workspace_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    repo_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("repositories.repo_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    branch: Mapped[str] = mapped_column(String(255), nullable=False)
+    commit_sha: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    approver_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    approver_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    approval_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmation_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=ApprovalStatus.REQUESTED.value,
+        index=True,
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(
+        String(255), unique=True, nullable=False, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+    workspace: Mapped["WorkspaceModel"] = relationship(
+        "WorkspaceModel", back_populates="approvals"
     )

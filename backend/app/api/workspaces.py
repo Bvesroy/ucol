@@ -10,6 +10,10 @@ from app.api.repositories import get_workspace_service
 from app.api.sandboxes import get_sandbox_manager
 from app.dependencies import get_db, require_internal_auth
 from app.schemas.workspace import (
+    PublishApprovalConfirmRequest,
+    PublishApprovalCreateRequest,
+    PublishApprovalResponse,
+    PublishApprovalRevokeRequest,
     WorkspaceAuditEvent,
     WorkspaceCheckoutRequest,
     WorkspaceCleanupResponse,
@@ -28,6 +32,12 @@ from app.services.workspace_service import WorkspaceService
 router = APIRouter(
     prefix="/api/v1/workspaces",
     tags=["workspaces"],
+    dependencies=[require_internal_auth],
+)
+
+approvals_router = APIRouter(
+    prefix="/api/v1/approvals",
+    tags=["approvals"],
     dependencies=[require_internal_auth],
 )
 
@@ -125,8 +135,39 @@ def publish_workspace(
     manager: SandboxManager = Depends(get_sandbox_manager),
     service: WorkspaceService = Depends(get_workspace_service),
 ) -> WorkspacePublishResponse:
-    """Push working branch after explicit external_publish_approved=true."""
+    """Push working branch after verifying a server-side publish approval."""
     return service.publish_changes(db, workspace_id, payload, manager=manager)
+
+
+@router.post(
+    "/{workspace_id}/approvals",
+    response_model=PublishApprovalResponse,
+    status_code=http_status.HTTP_201_CREATED,
+)
+def request_publish_approval(
+    workspace_id: str,
+    payload: PublishApprovalCreateRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> PublishApprovalResponse:
+    """Create or idempotently replay a server-side publish approval request."""
+    approval, created = service.request_publish_approval(db, workspace_id, payload)
+    response.status_code = (
+        http_status.HTTP_201_CREATED if created else http_status.HTTP_200_OK
+    )
+    return approval
+
+
+@router.get("/{workspace_id}/approvals", response_model=list[PublishApprovalResponse])
+def list_workspace_approvals(
+    workspace_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> list[PublishApprovalResponse]:
+    """List server-side publish approvals for a workspace."""
+    return service.list_workspace_approvals(db, workspace_id, limit=limit)
 
 
 @router.post("/{workspace_id}/cleanup", response_model=WorkspaceCleanupResponse)
@@ -150,3 +191,35 @@ def list_workspace_events(
 ) -> list[WorkspaceAuditEvent]:
     """List chronological audit events for a workspace."""
     return service.list_audit_events(db, workspace_id, limit=limit)
+
+
+@approvals_router.post("/{approval_id}/confirm", response_model=PublishApprovalResponse)
+def confirm_publish_approval(
+    approval_id: str,
+    payload: PublishApprovalConfirmRequest,
+    db: Session = Depends(get_db),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> PublishApprovalResponse:
+    """Confirm or reject a pending server-side publish approval."""
+    return service.confirm_publish_approval(db, approval_id, payload)
+
+
+@approvals_router.post("/{approval_id}/revoke", response_model=PublishApprovalResponse)
+def revoke_publish_approval(
+    approval_id: str,
+    payload: PublishApprovalRevokeRequest,
+    db: Session = Depends(get_db),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> PublishApprovalResponse:
+    """Revoke a requested or approved server-side publish approval."""
+    return service.revoke_publish_approval(db, approval_id, payload)
+
+
+@approvals_router.get("/{approval_id}", response_model=PublishApprovalResponse)
+def get_publish_approval(
+    approval_id: str,
+    db: Session = Depends(get_db),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> PublishApprovalResponse:
+    """Fetch a single server-side publish approval by ID."""
+    return service.get_publish_approval(db, approval_id)

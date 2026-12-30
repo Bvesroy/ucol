@@ -111,6 +111,10 @@ def _make_mock_backend(
                         sha256=VALID_SHA256,
                         size_bytes=128,
                         preview="route created tests passed",
+                        integrity_status="verified",
+                        verified_sha256=VALID_SHA256,
+                        verified_size_bytes=128,
+                        verification_source="backend_disk_sha256",
                     ).model_dump()
                 ],
                 "command_results": [

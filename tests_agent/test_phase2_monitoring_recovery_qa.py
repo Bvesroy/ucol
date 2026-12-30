@@ -351,6 +351,10 @@ def test_independent_qa_agent_verdicts() -> None:
         sha256=VALID_SHA256,
         size_bytes=2048,
         preview="wheel built",
+        integrity_status="verified",
+        verified_sha256=VALID_SHA256,
+        verified_size_bytes=2048,
+        verification_source="backend_disk_sha256",
     )
     full_result = ExecutionResult(
         session_id="s4",

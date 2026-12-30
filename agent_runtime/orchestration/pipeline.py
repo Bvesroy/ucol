@@ -15,6 +15,7 @@ from agent_runtime.agents.schemas import (
 )
 from agent_runtime.api_client.backend_client import BackendClient, BackendClientError
 from agent_runtime.config import AgentRuntimeSettings, redact_secrets
+from agent_runtime.orchestration.queue import DurableTaskQueue
 
 logger = logging.getLogger(__name__)
 
@@ -28,11 +29,13 @@ class TaskOrchestrationPipeline:
         backend_client: BackendClient,
         planner: PlannerAgent,
         lookup: LookupAgent,
+        queue: DurableTaskQueue | None = None,
     ) -> None:
         self._settings = settings
         self._backend_client = backend_client
         self._planner = planner
         self._lookup = lookup
+        self._queue = queue
 
     async def run(
         self,
@@ -136,6 +139,40 @@ class TaskOrchestrationPipeline:
                 )
                 if saved_status != "planned":
                     await self._backend_client.transition_task(task_id, "planned")
+
+                if self._queue is not None:
+                    self._queue.enqueue(
+                        task_id=task_id,
+                        subtask_id="",
+                        priority=100,
+                        idempotency_key=f"exec-queue:{task_id}",
+                        payload={
+                            "task_id": task_id,
+                            "owner_user_id": external_user_id,
+                            "plan": plan.model_dump(),
+                            "metadata": metadata or {},
+                        },
+                        max_attempts=max(1, self._settings.max_execution_retries + 1),
+                    )
+                    self._queue.enqueue_outbox_event(
+                        destination="all",
+                        event_type="task_planned",
+                        task_id=task_id,
+                        idempotency_key=f"outbox:task_planned:{task_id}",
+                        payload={
+                            "task_id": task_id,
+                            "status": "planned",
+                            "objective": plan.objective,
+                            "external_user_id": external_user_id,
+                        },
+                        max_attempts=max(1, self._settings.outbox_max_retries),
+                    )
+                    await self._safe_record_event(
+                        task_id,
+                        "task_enqueued",
+                        message="Approved plan enqueued for durable execution",
+                        data={"queue_idempotency_key": f"exec-queue:{task_id}"},
+                    )
 
                 return PipelineResult(
                     task_id=task_id,

@@ -537,6 +537,132 @@ def format_publish_result(
     return _truncate_for_telegram(_sanitize("\n".join(lines), settings))
 
 
+def format_publish_preview(
+    task_id: str,
+    workspaces: list[dict[str, Any]],
+    *,
+    confirmation_id: str | None = None,
+    expires_at: str | None = None,
+    settings: AgentRuntimeSettings | None = None,
+) -> str:
+    """Format workspace details and publish eligibility for explicit user confirmation."""
+    lines = [f"PUBLISH PREVIEW FOR TASK: {task_id}", "WORKSPACES:"]
+    if not workspaces:
+        lines.append("- No workspaces found.")
+    else:
+        for idx, raw_ws in enumerate(workspaces, start=1):
+            ws = _as_dict(raw_ws)
+            ws_id = str(ws.get("workspace_id") or ws.get("id") or "N/A")
+            repo_id = str(ws.get("repo_id") or "N/A")
+            repo_name = str(ws.get("repo_name") or repo_id)
+            branch = str(ws.get("branch") or ws.get("working_branch") or "N/A")
+            commit_sha = str(ws.get("commit_sha") or ws.get("head_commit") or "N/A")
+            status = str(ws.get("status") or "unknown")
+            eligible = bool(ws.get("eligible", False))
+            reason = str(ws.get("eligibility_reason") or "").strip()
+            elig_label = "ELIGIBLE" if eligible else (f"INELIGIBLE ({reason})" if reason else "INELIGIBLE")
+            lines.append(
+                f"{idx}. repo={repo_name} ({repo_id}) | workspace={ws_id} | "
+                f"branch={branch} | head_commit={commit_sha} | status={status} | {elig_label}"
+            )
+
+    if confirmation_id:
+        lines.append(f"CONFIRMATION ID: {confirmation_id}")
+        if expires_at:
+            lines.append(f"EXPIRES AT: {expires_at}")
+        lines.append(
+            f"NEXT: Tap Confirm below or run /publish confirm {confirmation_id}"
+        )
+        lines.append(
+            "NOTE: Auto-merge is disabled. Published branches require human PR review."
+        )
+    else:
+        lines.append("NEXT: No eligible workspaces available to publish.")
+
+    return _truncate_for_telegram(_sanitize("\n".join(lines), settings))
+
+
+def format_publish_results(
+    task_id: str,
+    results: list[Any],
+    settings: AgentRuntimeSettings | None = None,
+) -> str:
+    """Format one or more workspace publish results."""
+    if not results:
+        return format_error_message(task_id, "No publish results returned.", settings)
+    if len(results) == 1:
+        item = _as_dict(results[0])
+        if "task_id" not in item:
+            item = {**item, "task_id": task_id}
+        return format_publish_result(item, settings)
+
+    lines = [f"TASK: {task_id}", f"PUBLISHED WORKSPACES ({len(results)}):"]
+    for idx, raw in enumerate(results, start=1):
+        data = _as_dict(raw)
+        ws_id = str(data.get("workspace_id") or "N/A")
+        repo_id = str(data.get("repo_id") or "N/A")
+        branch = str(data.get("branch") or data.get("working_branch") or "N/A")
+        commit_sha = str(data.get("commit_sha") or "N/A")
+        remote_ref = str(data.get("remote_ref") or "N/A")
+        status = str(data.get("status") or "unknown")
+        pr_url = data.get("pr_url")
+        pr_suffix = f" | pr={pr_url}" if pr_url else ""
+        lines.append(
+            f"{idx}. [{status}] workspace={ws_id} | repo={repo_id} | branch={branch} | "
+            f"commit={commit_sha} | remote={remote_ref}{pr_suffix}"
+        )
+    lines.append(
+        "NOTE: Auto-merge is disabled. PR requires human review and manual merge."
+    )
+    return _truncate_for_telegram(_sanitize("\n".join(lines), settings))
+
+
+def format_publish_preview(
+    task_id: str,
+    candidates: list[dict[str, Any]],
+    *,
+    confirmation_id: str | None = None,
+    expires_in_sec: int | None = None,
+    settings: AgentRuntimeSettings | None = None,
+) -> str:
+    """Format workspace publish candidates and confirmation details for `/publish`."""
+    if not candidates:
+        return format_error_message(
+            task_id, f"No workspaces found for task {task_id}.", settings
+        )
+
+    lines = [
+        f"PUBLISH APPROVAL REQUIRED — TASK: {task_id}",
+        f"Workspaces ({len(candidates)}):",
+    ]
+    for idx, c in enumerate(candidates, start=1):
+        repo_id = str(c.get("repo_id") or "N/A")
+        repo_name = str(c.get("repo_name") or repo_id)
+        ws_id = str(c.get("workspace_id") or "N/A")
+        branch = str(c.get("branch") or "N/A")
+        commit_sha = str(c.get("commit_sha") or "N/A")
+        status = str(c.get("status") or "unknown")
+        eligible = bool(c.get("eligible", False))
+        reason = str(c.get("eligibility_reason") or ("eligible" if eligible else "ineligible"))
+        elig_label = "ELIGIBLE" if eligible else f"INELIGIBLE ({reason})"
+        lines.append(
+            f"{idx}. repo={repo_id} ({repo_name}) | ws={ws_id} | "
+            f"branch={branch} | sha={commit_sha} | status={status} | {elig_label}"
+        )
+
+    if confirmation_id:
+        ttl_note = f" (expires in {expires_in_sec}s)" if expires_in_sec else ""
+        lines.append(f"CONFIRMATION ID: {confirmation_id}{ttl_note}")
+        lines.append(
+            f"Use the inline buttons below or /publish confirm {confirmation_id} to proceed."
+        )
+    else:
+        lines.append("Select a workspace below to request publish confirmation.")
+
+    lines.append("NOTE: Auto-merge is disabled. Publishing pushes branch only.")
+    return _truncate_for_telegram(_sanitize("\n".join(lines), settings))
+
+
 def format_queue_status(
     queue_stats: dict[str, Any] | None,
     outbox_stats: dict[str, Any] | None,

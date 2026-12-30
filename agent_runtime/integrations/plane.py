@@ -44,7 +44,7 @@ class PlaneClient:
 
     def __init__(
         self,
-        base_url: str,
+        base_url: str = "",
         api_token: str = "",
         *,
         workspace_slug: str = "",
@@ -87,6 +87,11 @@ class PlaneClient:
         if self._owns_client:
             await self._client.aclose()
 
+    @property
+    def is_configured(self) -> bool:
+        """Return True when Plane base_url and API token are both configured."""
+        return bool(self.base_url and self._api_token)
+
     def _redact(self, text: str) -> str:
         """Strip configured Plane API token and runtime secrets from text."""
         redacted = redact_secrets(text, self._settings)
@@ -94,10 +99,12 @@ class PlaneClient:
             redacted = redacted.replace(self._api_token, "[REDACTED]")
         return redacted
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, idempotency_key: str | None = None) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self._api_token:
             headers["X-API-Key"] = self._api_token
+        if idempotency_key:
+            headers["X-Idempotency-Key"] = idempotency_key
         return headers
 
     def _issues_base_path(self, project_id: str | None = None) -> str:
@@ -137,11 +144,13 @@ class PlaneClient:
         *,
         json: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         if not self.base_url:
             raise PlaneClientError("Plane base_url is not configured.")
 
         url = self._build_url(path)
+        headers = self._headers(idempotency_key)
         last_error: PlaneClientError | None = None
 
         for attempt in range(self.max_retries + 1):
@@ -151,7 +160,7 @@ class PlaneClient:
                     url=url,
                     json=json,
                     params=params,
-                    headers=self._headers(),
+                    headers=headers,
                     timeout=self.timeout,
                 )
             except httpx.TimeoutException as exc:
@@ -239,6 +248,7 @@ class PlaneClient:
         project_id: str | None = None,
         labels: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Create a new Plane issue or update an existing one if issue_id is provided."""
         base_path = self._issues_base_path(project_id)
@@ -255,8 +265,18 @@ class PlaneClient:
             payload["metadata"] = dict(metadata)
 
         if issue_id:
-            return await self._request("PATCH", f"{base_path}/{issue_id}/", json=payload)
-        return await self._request("POST", f"{base_path}/", json=payload)
+            return await self._request(
+                "PATCH",
+                f"{base_path}/{issue_id}/",
+                json=payload,
+                idempotency_key=idempotency_key,
+            )
+        return await self._request(
+            "POST",
+            f"{base_path}/",
+            json=payload,
+            idempotency_key=idempotency_key,
+        )
 
     async def sync_task_status(
         self,
@@ -267,6 +287,7 @@ class PlaneClient:
         project_id: str | None = None,
         summary: str = "",
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Synchronize a UCOL task status to Plane."""
         mapped_state = _STATUS_TO_PLANE_STATE.get(status.lower(), status)
@@ -280,7 +301,12 @@ class PlaneClient:
                 payload["description_html"] = summary
             if metadata:
                 payload["metadata"] = dict(metadata)
-            return await self._request("PATCH", f"{base_path}/{issue_id}/", json=payload)
+            return await self._request(
+                "PATCH",
+                f"{base_path}/{issue_id}/",
+                json=payload,
+                idempotency_key=idempotency_key,
+            )
 
         return await self.create_or_update_issue(
             task_id=task_id,
@@ -289,6 +315,7 @@ class PlaneClient:
             state=mapped_state,
             project_id=project_id,
             metadata=metadata,
+            idempotency_key=idempotency_key,
         )
 
     async def add_comment(
@@ -298,6 +325,7 @@ class PlaneClient:
         comment: str,
         project_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Add a comment to an existing Plane issue."""
         if not issue_id:
@@ -307,7 +335,10 @@ class PlaneClient:
         if metadata:
             payload["metadata"] = dict(metadata)
         return await self._request(
-            "POST", f"{base_path}/{issue_id}/comments/", json=payload
+            "POST",
+            f"{base_path}/{issue_id}/comments/",
+            json=payload,
+            idempotency_key=idempotency_key,
         )
 
 

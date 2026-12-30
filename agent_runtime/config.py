@@ -37,6 +37,7 @@ class AgentRuntimeSettings(BaseModel):
     internal_api_token: str = ""
     telegram_bot_token: str = ""
     telegram_allowed_user_ids: list[int] = Field(default_factory=list)
+    telegram_user_roles: dict[int, str] = Field(default_factory=dict)
 
     llm_provider: Literal["ollama", "openrouter", "auto"] = "ollama"
     allow_remote_fallback: bool = False
@@ -76,6 +77,9 @@ class AgentRuntimeSettings(BaseModel):
     n8n_api_key: str = ""
     github_default_owner: str = ""
     approval_ttl_seconds: int = Field(default=3600, gt=0)
+    queue_db_path: str = "data/queue.db"
+    queue_lease_seconds: float = Field(default=60.0, gt=0)
+    outbox_lease_seconds: float = Field(default=30.0, gt=0)
     queue_poll_interval_sec: float = Field(default=1.0, gt=0)
     outbox_max_retries: int = Field(default=3, ge=0)
     max_concurrent_runs: int = Field(default=3, ge=1)
@@ -104,6 +108,40 @@ class AgentRuntimeSettings(BaseModel):
             return result
         raise ValueError(
             "telegram_allowed_user_ids must be a comma-separated string or list of integers"
+        )
+
+    @field_validator("telegram_user_roles", mode="before")
+    @classmethod
+    def _parse_user_roles(cls, value: Any) -> dict[int, str]:
+        if value is None or value == "":
+            return {}
+        if isinstance(value, dict):
+            return {
+                int(k): str(v).strip().lower()
+                for k, v in value.items()
+                if str(k).strip() and str(v).strip()
+            }
+        if isinstance(value, str):
+            roles: dict[int, str] = {}
+            for part in value.split(","):
+                item = part.strip()
+                if not item:
+                    continue
+                if ":" not in item:
+                    raise ValueError(
+                        f"Invalid telegram_user_roles entry {item!r}; expected '<user_id>:<role>'"
+                    )
+                raw_uid, raw_role = item.split(":", 1)
+                uid_str = raw_uid.strip()
+                role_str = raw_role.strip().lower()
+                if not uid_str or not role_str:
+                    raise ValueError(
+                        f"Invalid telegram_user_roles entry {item!r}; expected '<user_id>:<role>'"
+                    )
+                roles[int(uid_str)] = role_str
+            return roles
+        raise ValueError(
+            "telegram_user_roles must be a comma-separated 'user_id:role' string or dict"
         )
 
     @field_validator("llm_provider", mode="before")
@@ -140,6 +178,7 @@ def load_settings(
         "INTERNAL_API_TOKEN": "internal_api_token",
         "TELEGRAM_BOT_TOKEN": "telegram_bot_token",
         "TELEGRAM_ALLOWED_USER_IDS": "telegram_allowed_user_ids",
+        "TELEGRAM_USER_ROLES": "telegram_user_roles",
         "LLM_PROVIDER": "llm_provider",
         "ALLOW_REMOTE_FALLBACK": "allow_remote_fallback",
         "OLLAMA_BASE_URL": "ollama_base_url",
@@ -171,6 +210,9 @@ def load_settings(
         "N8N_API_KEY": "n8n_api_key",
         "GITHUB_DEFAULT_OWNER": "github_default_owner",
         "APPROVAL_TTL_SECONDS": "approval_ttl_seconds",
+        "QUEUE_DB_PATH": "queue_db_path",
+        "QUEUE_LEASE_SECONDS": "queue_lease_seconds",
+        "OUTBOX_LEASE_SECONDS": "outbox_lease_seconds",
         "QUEUE_POLL_INTERVAL_SEC": "queue_poll_interval_sec",
         "OUTBOX_MAX_RETRIES": "outbox_max_retries",
         "MAX_CONCURRENT_RUNS": "max_concurrent_runs",

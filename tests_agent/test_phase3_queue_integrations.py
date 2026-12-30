@@ -497,13 +497,18 @@ async def test_n8n_integration_hook_noop_and_enabled() -> None:
 @pytest.mark.asyncio
 async def test_github_delivery_manager_approval_gate_never_automerge_and_audit() -> None:
     manager = GitHubDeliveryManager()
+    sha = "abc1234" + "0" * 33
     backend_client = SimpleNamespace(
+        request_workspace_approval=AsyncMock(return_value={"approval_id": "appr-1"}),
+        confirm_approval=AsyncMock(
+            return_value={"approval_id": "appr-1", "status": "approved"}
+        ),
         publish_workspace=AsyncMock(
             return_value={
                 "workspace_id": "ws-1",
                 "repo_id": "ucol-repo",
                 "branch": "feat/p3",
-                "commit_sha": "abc1234",
+                "commit_sha": sha,
                 "remote_ref": "refs/heads/feat/p3",
                 "pr_url": "https://github.com/org/repo/pull/12",
                 "status": "published",
@@ -512,15 +517,17 @@ async def test_github_delivery_manager_approval_gate_never_automerge_and_audit()
         record_event=AsyncMock(),
     )
 
-    # Blocks when unapproved (None, False, or ApprovalFlags without external_publish_approved)
+    # Blocks when role is viewer, commit_sha is empty, confirmation_id is empty, or approval_source is empty
     with pytest.raises(PublishApprovalError):
         manager.prepare_publish(
             task_id="t-1",
             workspace_id="ws-1",
             repo_id="ucol-repo",
             branch="feat/p3",
+            commit_sha=sha,
             actor="111222",
-            approval_flags=None,
+            role="viewer",
+            confirmation_id="nonce-1",
         )
 
     with pytest.raises(PublishApprovalError):
@@ -528,10 +535,12 @@ async def test_github_delivery_manager_approval_gate_never_automerge_and_audit()
             backend_client=backend_client,
             task_id="t-1",
             workspace_id="ws-1",
-            actor="111222",
             repo_id="ucol-repo",
             branch="feat/p3",
-            approval_flags={"external_publish_approved": False},
+            commit_sha="",
+            actor="111222",
+            role="operator",
+            confirmation_id="nonce-1",
         )
 
     with pytest.raises(PublishApprovalError):
@@ -539,10 +548,26 @@ async def test_github_delivery_manager_approval_gate_never_automerge_and_audit()
             backend_client=backend_client,
             task_id="t-1",
             workspace_id="ws-1",
-            actor="111222",
             repo_id="ucol-repo",
             branch="feat/p3",
-            approval_flags=ApprovalFlags(require_user_approval=True),
+            commit_sha=sha,
+            actor="111222",
+            role="operator",
+            confirmation_id="",
+        )
+
+    with pytest.raises(PublishApprovalError):
+        await manager.execute_publish(
+            backend_client=backend_client,
+            task_id="t-1",
+            workspace_id="ws-1",
+            repo_id="ucol-repo",
+            branch="feat/p3",
+            commit_sha=sha,
+            actor="111222",
+            role="operator",
+            confirmation_id="nonce-1",
+            approval_source="",
         )
 
     # Blocks auto_merge=True and protected branches
@@ -552,8 +577,10 @@ async def test_github_delivery_manager_approval_gate_never_automerge_and_audit()
             workspace_id="ws-1",
             repo_id="ucol-repo",
             branch="feat/p3",
+            commit_sha=sha,
             actor="111222",
-            approval_flags={"external_publish_approved": True},
+            role="operator",
+            confirmation_id="nonce-1",
             auto_merge=True,
         )
 
@@ -562,22 +589,27 @@ async def test_github_delivery_manager_approval_gate_never_automerge_and_audit()
             backend_client=backend_client,
             task_id="t-1",
             workspace_id="ws-1",
-            actor="111222",
             repo_id="ucol-repo",
             branch="main",
-            approval_flags={"external_publish_approved": True},
+            commit_sha=sha,
+            actor="111222",
+            role="operator",
+            confirmation_id="nonce-1",
         )
 
     backend_client.publish_workspace.assert_not_called()
 
-    # Succeeds with explicit approval_flags and never auto-merges
+    # Succeeds with trusted server-side approval flow and never auto-merges
     plan = manager.prepare_publish(
         task_id="t-1",
         workspace_id="ws-1",
         repo_id="ucol-repo",
         branch="feat/p3",
+        commit_sha=sha,
         actor="111222",
-        approval_flags={"external_publish_approved": True},
+        role="operator",
+        confirmation_id="nonce-1",
+        approval_source="telegram",
     )
     assert plan["auto_merge"] is False
     assert plan["requires_human_review"] is True
@@ -586,15 +618,21 @@ async def test_github_delivery_manager_approval_gate_never_automerge_and_audit()
         backend_client=backend_client,
         task_id="t-1",
         workspace_id="ws-1",
-        actor="111222",
         repo_id="ucol-repo",
         branch="feat/p3",
-        approval_token="tg:111222:77",
+        commit_sha=sha,
+        actor="111222",
+        role="operator",
+        confirmation_id="nonce-1",
+        approval_source="telegram",
     )
     assert result["status"] == "published"
+    assert result["approval_id"] == "appr-1"
     assert result["auto_merge"] is False
     assert result["requires_human_review"] is True
 
+    backend_client.request_workspace_approval.assert_awaited_once()
+    backend_client.confirm_approval.assert_awaited_once()
     backend_client.publish_workspace.assert_awaited_once()
     backend_client.record_event.assert_awaited_once()
 
@@ -605,4 +643,5 @@ async def test_github_delivery_manager_approval_gate_never_automerge_and_audit()
         "execute_publish",
     ]
     assert all(entry["auto_merge"] is False for entry in audit_entries)
-    assert audit_entries[1]["approval_method"] == "approval_token"
+    assert audit_entries[1]["approval_source"] == "telegram"
+    assert audit_entries[1]["approval_id"] == "appr-1"

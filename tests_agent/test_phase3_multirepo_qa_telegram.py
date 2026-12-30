@@ -161,14 +161,20 @@ def test_qa_verify_multi_repo_delivery_success_and_failures() -> None:
     # 1. Verified success
     good_diffs = {
         "repo-api": {
+            "workspace_id": "ws-api",
             "branch": "feat/p3",
-            "head_commit": "a1b2c3d4",
+            "head_commit": "a1b2c3d4" * 5,
             "changed_files": ["api/routes.py"],
+            "test_commands": ["pytest api/"],
+            "exit_codes": [0],
         },
         "repo-web": {
+            "workspace_id": "ws-web",
             "branch": "feat/p3",
-            "head_commit": "e5f6a7b8",
+            "head_commit": "e5f6a7b8" * 5,
             "changed_files": ["web/app.tsx"],
+            "test_commands": ["npm test"],
+            "exit_codes": [0],
         },
     }
     report_ok = qa.verify_multi_repo_delivery(
@@ -231,7 +237,7 @@ def test_qa_verify_multi_repo_delivery_success_and_failures() -> None:
         expected_repo_branches=expected_branches,
     )
     assert report_missing_repo.verdict == "VERIFICATION_FAILED"
-    assert "missing_repo_diff:repo-web" in report_missing_repo.checks_failed
+    assert "missing_repo_evidence:repo-web" in report_missing_repo.checks_failed
 
     # 5. Missing test / exit evidence -> INSUFFICIENT_EVIDENCE (never VERIFIED_SUCCESS)
     no_evidence_result = ExecutionResult(
@@ -241,16 +247,30 @@ def test_qa_verify_multi_repo_delivery_success_and_failures() -> None:
         exit_code=None,
         command_results=[],
     )
+    no_test_diffs = {
+        "repo-api": {
+            "workspace_id": "ws-api",
+            "branch": "feat/p3",
+            "head_commit": "a1b2c3d4" * 5,
+            "changed_files": ["api/routes.py"],
+        },
+        "repo-web": {
+            "workspace_id": "ws-web",
+            "branch": "feat/p3",
+            "head_commit": "e5f6a7b8" * 5,
+            "changed_files": ["web/app.tsx"],
+        },
+    }
     report_no_test = qa.verify_multi_repo_delivery(
         task_id="task-mr-1",
         subtask=subtask,
         result=no_evidence_result,
-        workspace_diffs=good_diffs,
+        workspace_diffs=no_test_diffs,
         expected_repo_branches=expected_branches,
         logs={},
     )
     assert report_no_test.verdict == "INSUFFICIENT_EVIDENCE"
-    assert any("Missing test output or exit code evidence" in m for m in report_no_test.missing_requirements)
+    assert any("Missing independent test execution evidence" in m for m in report_no_test.missing_requirements)
 
 
 # ---------------------------------------------------------------------------
@@ -306,10 +326,12 @@ async def test_phase3_telegram_authorized_commands_and_secret_redaction(
     bot_secret = "123456:TEST_TELEGRAM_BOT_TOKEN_SECRET"
     settings = make_settings(
         telegram_allowed_user_ids=[111222],
+        telegram_user_roles={111222: "operator"},
         internal_api_token=secret_token,
         telegram_bot_token=bot_secret,
     )
     backend_client = SimpleNamespace(
+        get_task=AsyncMock(return_value={"id": "task-10", "status": "completed"}),
         list_repositories=AsyncMock(
             return_value=[
                 {
@@ -394,11 +416,31 @@ async def test_phase3_telegram_authorized_commands_and_secret_redaction(
     await handlers.publish_command(upd_pub_usage, _make_context())
     assert "Usage: /publish" in upd_pub_usage.effective_message.reply_text.call_args.args[0]
 
-    # /publish task-10 (resolves ws-10 from list_workspaces, redacts bot_secret)
-    upd_pub = _make_update(user_id=111222)
+    # /publish task-10 -> preview first, then callback confirm (redacts bot_secret)
+    upd_pub = _make_update(user_id=111222, chat_id=9001)
     await handlers.publish_command(upd_pub, _make_context(args=["task-10"]))
+    github_delivery.execute_publish.assert_not_called()
+    markup = upd_pub.effective_message.reply_text.call_args.kwargs["reply_markup"]
+    confirm_data = next(
+        btn.callback_data
+        for row in markup.inline_keyboard
+        for btn in row
+        if btn.callback_data.startswith("pub_confirm:")
+    )
+    cb_upd = SimpleNamespace(
+        effective_user=SimpleNamespace(id=111222, username="tester"),
+        effective_chat=SimpleNamespace(id=9001),
+        callback_query=SimpleNamespace(
+            id="cb-10",
+            data=confirm_data,
+            message=SimpleNamespace(chat_id=9001, message_id=77),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        ),
+    )
+    await handlers.publish_callback_handler(cb_upd, _make_context())
     github_delivery.execute_publish.assert_awaited_once()
-    pub_reply = upd_pub.effective_message.reply_text.call_args.args[0]
+    pub_reply = cb_upd.callback_query.edit_message_text.call_args.args[0]
     assert "PUBLISH STATUS: published" in pub_reply
     assert "Auto-merge is disabled" in pub_reply
     assert bot_secret not in pub_reply

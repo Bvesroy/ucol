@@ -653,10 +653,13 @@ async def test_unauthorized_user_rejected_on_phase3_handlers(
 async def test_phase3_commands_and_rate_limiting(make_settings: Any) -> None:
     settings = make_settings(
         telegram_allowed_user_ids=[111222],
+        telegram_user_roles={111222: "operator"},
         internal_api_token="secret-p3-tok",
         rate_limit_per_minute=20,
     )
+    sha = "abc123456789" + "0" * 28
     backend_client = SimpleNamespace(
+        get_task=AsyncMock(return_value={"id": "task-1", "status": "completed"}),
         list_repositories=AsyncMock(
             return_value=[
                 {
@@ -677,16 +680,18 @@ async def test_phase3_commands_and_rate_limiting(make_settings: Any) -> None:
                     "repo_id": "ucol",
                     "working_branch": "feat/p3",
                     "status": "committed",
-                    "head_commit": "abc123456789",
+                    "head_commit": sha,
                 }
             ]
         ),
+        request_workspace_approval=AsyncMock(return_value={"approval_id": "appr-1"}),
+        confirm_approval=AsyncMock(return_value={"approval_id": "appr-1", "status": "approved"}),
         publish_workspace=AsyncMock(
             return_value={
                 "workspace_id": "ws-1",
                 "repo_id": "ucol",
                 "branch": "feat/p3",
-                "commit_sha": "abc123456789",
+                "commit_sha": sha,
                 "remote_ref": "refs/heads/feat/p3",
                 "status": "published",
             }
@@ -708,7 +713,7 @@ async def test_phase3_commands_and_rate_limiting(make_settings: Any) -> None:
                 "workspace_id": "ws-1",
                 "repo_id": "ucol",
                 "branch": "feat/p3",
-                "commit_sha": "abc123456789",
+                "commit_sha": sha,
                 "remote_ref": "refs/heads/feat/p3",
                 "status": "published",
             }
@@ -744,24 +749,68 @@ async def test_phase3_commands_and_rate_limiting(make_settings: Any) -> None:
     await handlers.publish_command(upd_pub_empty, _make_context(args=[]))
     assert "Usage: /publish" in upd_pub_empty.effective_message.reply_text.call_args.args[0]
 
-    # /publish <task_id> <workspace_id> via github_delivery
-    upd_pub = _make_update(user_id=111222)
+    # /publish <task_id> <workspace_id> -> preview first, then callback confirm via github_delivery
+    upd_pub = _make_update(user_id=111222, chat_id=9001)
     await handlers.publish_command(upd_pub, _make_context(args=["task-1", "ws-1"]))
+    github_delivery.execute_publish.assert_not_called()
+    preview_reply = upd_pub.effective_message.reply_text.call_args.args[0]
+    assert "CONFIRMATION ID:" in preview_reply
+    markup = upd_pub.effective_message.reply_text.call_args.kwargs["reply_markup"]
+    confirm_data = next(
+        btn.callback_data
+        for row in markup.inline_keyboard
+        for btn in row
+        if btn.callback_data.startswith("pub_confirm:")
+    )
+    cb_upd = SimpleNamespace(
+        effective_user=SimpleNamespace(id=111222, username="tester"),
+        effective_chat=SimpleNamespace(id=9001),
+        callback_query=SimpleNamespace(
+            id="cb-1",
+            data=confirm_data,
+            message=SimpleNamespace(chat_id=9001, message_id=77),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        ),
+    )
+    await handlers.publish_callback_handler(cb_upd, _make_context())
     github_delivery.execute_publish.assert_awaited_once()
-    pub_reply = upd_pub.effective_message.reply_text.call_args.args[0]
+    pub_reply = cb_upd.callback_query.edit_message_text.call_args.args[0]
     assert "PUBLISH STATUS: published" in pub_reply
     assert "Auto-merge is disabled" in pub_reply
 
-    # /publish <task_id> fallback without github_delivery (resolves workspace_id)
+    # /publish <task_id> fallback without github_delivery (preview -> confirm -> server approval chain)
     handlers_fallback = TelegramHandlers(
         settings,
         backend_client,  # type: ignore[arg-type]
         pipeline,  # type: ignore[arg-type]
     )
-    upd_pub_fb = _make_update(user_id=111222)
+    upd_pub_fb = _make_update(user_id=111222, chat_id=9001)
     await handlers_fallback.publish_command(upd_pub_fb, _make_context(args=["task-1"]))
+    backend_client.publish_workspace.assert_not_called()
+    fb_markup = upd_pub_fb.effective_message.reply_text.call_args.kwargs["reply_markup"]
+    fb_confirm_data = next(
+        btn.callback_data
+        for row in fb_markup.inline_keyboard
+        for btn in row
+        if btn.callback_data.startswith("pub_confirm:")
+    )
+    cb_fb = SimpleNamespace(
+        effective_user=SimpleNamespace(id=111222, username="tester"),
+        effective_chat=SimpleNamespace(id=9001),
+        callback_query=SimpleNamespace(
+            id="cb-2",
+            data=fb_confirm_data,
+            message=SimpleNamespace(chat_id=9001, message_id=78),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        ),
+    )
+    await handlers_fallback.publish_callback_handler(cb_fb, _make_context())
+    backend_client.request_workspace_approval.assert_awaited_once()
+    backend_client.confirm_approval.assert_awaited_once()
     backend_client.publish_workspace.assert_awaited_once()
-    pub_fb_reply = upd_pub_fb.effective_message.reply_text.call_args.args[0]
+    pub_fb_reply = cb_fb.callback_query.edit_message_text.call_args.args[0]
     assert "PUBLISH STATUS: published" in pub_fb_reply
     assert "human review" in pub_fb_reply.lower()
 
